@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from ..core.glossary import split_terms
+from ..core.project_manager import REGISTRY_WRITE_BLOCKED_TEXT
 from .app import get_pm, templates, project_read_lease
 
 router = APIRouter()
@@ -64,6 +65,9 @@ async def glossary_save(
     примечание заменяются, а не дописываются, как у агента."""
     _project(project_id)
     pm = get_pm()
+    if pm.registry_readonly:
+        # R1/R6: словарь пишет файлы проекта — единый отказ записи.
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT)
 
     def save():
         resolved = pm.get_search(project_id).resolve_glossary_target(target)
@@ -88,7 +92,11 @@ async def glossary_save(
 @router.post("/api/projects/{project_id}/glossary/{entry_id}/delete")
 def glossary_delete(project_id: str, entry_id: str):
     _project(project_id)
-    get_pm().get_glossary(project_id).remove(entry_id)
+    pm = get_pm()
+    if pm.registry_readonly:
+        # R1/R6: словарь пишет файлы проекта — единый отказ записи.
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT)
+    pm.get_glossary(project_id).remove(entry_id)
     return RedirectResponse(f"/projects/{project_id}/glossary", status_code=303)
 
 

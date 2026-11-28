@@ -308,6 +308,11 @@ main:focus { outline: none; }
     background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius);
     padding: var(--space-5); margin-bottom: var(--space-4); box-shadow: var(--shadow-1);
 }
+/* R1: баннер «только чтение» — каталог данных занят другим экземпляром. */
+.readonly-banner {
+    background: var(--warning-bg); color: var(--warning); border-bottom: 1px solid var(--border);
+    padding: 8px var(--space-5); font-size: var(--fs-sm); text-align: center;
+}
 .card-header { display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); margin-bottom: var(--space-3); }
 .card h2 { font-size: var(--fs-xl); font-weight: 600; letter-spacing: -.01em; }
 .card h3 { font-size: var(--fs-md); font-weight: 600; margin-bottom: var(--space-2); }

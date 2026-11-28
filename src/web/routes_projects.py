@@ -8,7 +8,8 @@ from starlette.concurrency import run_in_threadpool
 
 from .app import templates, get_pm, project_read_lease
 from ..core.project_manager import (PROJECT_GONE, ProjectFilesNotRemovedError,
-                                     ReindexInProgressError)
+                                     ReindexInProgressError, RegistryWriteBlocked,
+                                     REGISTRY_WRITE_BLOCKED_TEXT)
 from ..core.source_delta import DeltaBusy
 
 logger = logging.getLogger('ariadna')
@@ -48,8 +49,9 @@ async def project_create(
     pm = get_pm()
     try:
         await run_in_threadpool(pm.create_project, project_id, name, description)
-    except TimeoutError as e:
-        raise HTTPException(409, str(e)) from e
+    except (RegistryWriteBlocked, TimeoutError) as e:
+        # R6: единый отказ записи — один код и один текст на всех маршрутах.
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except (ValueError, OSError) as e:
         raise HTTPException(400, str(e))
     return RedirectResponse(f"/projects/{project_id}", status_code=303)
@@ -185,6 +187,8 @@ async def update_project_meta(
         pm.update_project(project_id, **changes)
         if 'platform_version' in changes:
             pm.warm_platform_checks(project_id=project_id)
+    except (RegistryWriteBlocked, TimeoutError) as e:
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     except KeyError:
@@ -218,6 +222,8 @@ async def add_source(
         )
         if auto_reindex and source.xml_path:
             pm.reindex_async(project_id)
+    except (RegistryWriteBlocked, TimeoutError) as e:
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except (ValueError, KeyError) as e:
         raise HTTPException(400, str(e))
 
@@ -239,6 +245,9 @@ async def reindex_project(request: Request, project_id: str, source_id: str | No
 
     result = pm.reindex_async(project_id, source_id=source_id if source_id else None)
     if result['status'] == 'error':
+        if result.get('error') == REGISTRY_WRITE_BLOCKED_TEXT:
+            # R6: единый отказ записи — один код и один текст.
+            raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT)
         # Проект могли удалить между проверкой выше и запуском.
         raise HTTPException(404 if project_id not in {p.id for p in pm.list_projects()} else 500,
                             f"Не удалось начать переиндексацию: {result['error']}")
@@ -311,6 +320,10 @@ async def update_source(
             result = pm.reindex_async(project_id, source_id=source_id)
             if result['status'] == 'already_running':
                 raise HTTPException(409, 'Выгрузка обновлена, но переиндексация уже выполняется; проверьте статус проекта')
+            if result.get('error') == REGISTRY_WRITE_BLOCKED_TEXT:
+                raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT)
+    except (RegistryWriteBlocked, TimeoutError) as e:
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except DeltaBusy as e:
         raise HTTPException(409, f'Источник занят другой операцией: {e}') from e
     except ReindexInProgressError as e:
@@ -327,6 +340,8 @@ async def remove_source(project_id: str, source_id: str, next: str = Form('')):
     pm = get_pm()
     try:
         await run_in_threadpool(pm.remove_source, project_id, source_id)
+    except (RegistryWriteBlocked, TimeoutError) as e:
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except DeltaBusy as e:
         raise HTTPException(409, f'Источник занят другой операцией: {e}') from e
     except ReindexInProgressError as e:
@@ -341,8 +356,8 @@ async def delete_project(project_id: str):
     pm = get_pm()
     try:
         deleted = await run_in_threadpool(pm.delete_project, project_id)
-    except TimeoutError as e:
-        raise HTTPException(409, str(e)) from e
+    except (RegistryWriteBlocked, TimeoutError) as e:
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except ReindexInProgressError as e:
         raise HTTPException(409, f"Нельзя удалить проект: {e}")
     except ProjectFilesNotRemovedError as e:
@@ -373,8 +388,8 @@ async def delete_project_post(project_id: str):
     pm = get_pm()
     try:
         deleted = await run_in_threadpool(pm.delete_project, project_id)
-    except TimeoutError as e:
-        raise HTTPException(409, str(e)) from e
+    except (RegistryWriteBlocked, TimeoutError) as e:
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except ReindexInProgressError as e:
         raise HTTPException(409, f"Нельзя удалить проект: {e}")
     except ProjectFilesNotRemovedError as e:
