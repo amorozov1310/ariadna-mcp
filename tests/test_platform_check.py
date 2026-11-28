@@ -2242,7 +2242,15 @@ def test_save_checks_directory_before_replacing_archive(project, monkeypatch):
     assert 'НесуществующийВызов()' in _ready_check(pm)
     path = _report_archive(pm)
     before = path.read_bytes()
-    monkeypatch.setattr(platform_check, 'directory_is_safe', lambda *args, **kwargs: False)
+    checks = []
+
+    def late_check(*args, **kwargs):
+        checks.append(args[0])
+        # Первичная проверка проходит; второй вызов идёт после создания
+        # временного ZIP непосредственно перед заменой опубликованного файла.
+        return len(checks) != 2
+
+    monkeypatch.setattr(platform_check, 'directory_is_safe', late_check)
     report = platform_check._Report()
     report.count = 0
     report.starts = []
@@ -2250,6 +2258,7 @@ def test_save_checks_directory_before_replacing_archive(project, monkeypatch):
     report.blocks = []
     assert report.save(path, 'key', before_replace=lambda: None,
                        allowed_root=pm._index_path('demo').parent.parent) is False
+    assert len(checks) == 2
     assert path.read_bytes() == before
 
 

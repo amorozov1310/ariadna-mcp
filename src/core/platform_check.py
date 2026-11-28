@@ -693,6 +693,8 @@ def forget_report_version(version, allowed_root=None, protected_roots=()):
     for parent in (allowed_root, allowed_root / 'reports',
                    allowed_root / '.ariadna-service' / 'reports'):
         try:
+            if parent.is_dir():
+                discovered.add(parent.resolve())
             discovered.update(child.resolve() for child in parent.iterdir() if child.is_dir())
         except FileNotFoundError:
             continue
@@ -704,11 +706,7 @@ def forget_report_version(version, allowed_root=None, protected_roots=()):
             locks.enter_context(_lru_lock(directory))
         for directory in directories:
             _sync_archive_registry(directory)
-        with _REPORTS_LOCK:
-            obsolete = [directory / filename
-                        for directory, versions in _VERSION_ARCHIVES.items()
-                        if inside_trusted_root(directory)
-                        if (filename := versions.get(version))]
+        obsolete = []
         # Старые ZIP не содержат версии в заголовке. Это только кэш, поэтому
         # при удалении справки очищаем такие архивы во всех известных раскладках.
         for directory in directories:
@@ -721,7 +719,10 @@ def forget_report_version(version, allowed_root=None, protected_roots=()):
             for path in paths:
                 if not path.name.startswith('platform-check') or not path.name.endswith('.zip'):
                     continue
-                if not _CACHE_ARCHIVE.fullmatch(path.name) or path in obsolete:
+                if not _CACHE_ARCHIVE.fullmatch(path.name):
+                    continue
+                if _archive_version(path) == version:
+                    obsolete.append(path)
                     continue
                 try:
                     with ZipFile(path) as archive:
@@ -749,11 +750,12 @@ def forget_report_version(version, allowed_root=None, protected_roots=()):
             for directory, versions in list(_VERSION_ARCHIVES.items()):
                 if not inside_trusted_root(directory):
                     continue
-                filename = versions.pop(version, None)
-                if filename:
-                    _ARCHIVE_RECENCY.pop((directory / filename).resolve(), None)
-                    if _SELECTED_ARCHIVES.get(directory) == filename:
-                        _SELECTED_ARCHIVES.pop(directory, None)
+                for path in obsolete:
+                    if path.parent.resolve() == directory:
+                        _ARCHIVE_RECENCY.pop(path.resolve(), None)
+                        if _SELECTED_ARCHIVES.get(directory) == path.name:
+                            _SELECTED_ARCHIVES.pop(directory, None)
+                versions.pop(version, None)
                 if not versions:
                     _VERSION_ARCHIVES.pop(directory, None)
             for directory, selected_version in list(_SELECTED_VERSIONS.items()):
@@ -841,8 +843,13 @@ def prune_report_archives(db_path, keep=(), protected_roots=()):
     """Удалить архивы предыдущего индекса и общий ZIP старого формата."""
     directory = _report_directory(db_path)
     allowed_root = Path(db_path).parent.parent
-    if not directory.exists() and not is_link_like(directory):
-        return RemovalResult(True)
+    try:
+        directory.stat()
+    except FileNotFoundError:
+        if not is_link_like(directory):
+            return RemovalResult(True)
+    except OSError as exc:
+        return RemovalResult(False, f'Не удалось проверить каталог архивов {directory}: {exc}')
     if not directory_is_safe(directory, allowed_root, protected_roots=protected_roots):
         logger.warning('Пропускаю очистку архивов в небезопасном каталоге %s', directory)
         return RemovalResult(False, 'каталог архивов небезопасен')
@@ -876,10 +883,9 @@ def _sync_archive_registry(directory):
     recovered_versions = {}
     for path in archives:
         try:
-            with ZipFile(path) as archive:
-                header = json.loads(archive.read('report.json'))
-            if len(header) > 3 and header[3]:
-                recovered_versions[header[3]] = path.name
+            version = _archive_version(path)
+            if version:
+                recovered_versions[version] = path.name
         except (OSError, BadZipFile, KeyError, ValueError, TypeError):
             continue
     with _REPORTS_LOCK:
@@ -896,6 +902,15 @@ def _sync_archive_registry(directory):
         for path in list(_ARCHIVE_RECENCY):
             if path.parent == directory and path.name not in existing:
                 _ARCHIVE_RECENCY.pop(path, None)
+
+
+def _archive_version(path):
+    try:
+        with ZipFile(path) as archive:
+            header = json.loads(archive.read('report.json'))
+        return header[3] if len(header) > 3 else None
+    except (OSError, BadZipFile, KeyError, ValueError, TypeError, IndexError):
+        return None
 
 
 def _trim_archives(published, allowed_root=None, protected_roots=()):
@@ -1420,20 +1435,29 @@ def _request_report(engine, index, mode, revision, project_id, *, warm=False, in
         pin = project_pin(project_id) if project_pin is not None else None
         if pin is not None:
             pin.__enter__()
+        start_error = None
+        closing = False
         with _REPORTS_LOCK:
             if db in _CLOSING_DATABASES:
-                if pin is not None:
-                    pin.__exit__(None, None, None)
-                raise ReportUnavailable('Индекс закрывается. Повторите проверку.')
-            thread = Thread(target=prepare, args=(report, pin), daemon=True, name=f'platform-check-{project_id}')
-            _REPORT_JOBS[cache_id] = thread
-            try:
-                thread.start()
-            except RuntimeError:
-                _REPORT_JOBS.pop(cache_id, None)
-                if pin is not None:
-                    pin.__exit__(None, None, None)
-                raise
+                closing = True
+            else:
+                thread = Thread(target=prepare, args=(report, pin), daemon=True,
+                                name=f'platform-check-{project_id}')
+                _REPORT_JOBS[cache_id] = thread
+                try:
+                    thread.start()
+                except RuntimeError as exc:
+                    _REPORT_JOBS.pop(cache_id, None)
+                    start_error = exc
+        # Снятие pin может взять mutex пула БД; никогда не делать это под
+        # _REPORTS_LOCK, иначе возникает цикл пул → реестр → отчёты → пул.
+        if closing or start_error is not None:
+            if pin is not None:
+                pin.__exit__(None, None, None)
+        if closing:
+            raise ReportUnavailable('Индекс закрывается. Повторите проверку.')
+        if start_error is not None:
+            raise start_error
     raise ReportUnavailable('Отчёт готовится. Повторите вызов через минуту-две.')
 
 

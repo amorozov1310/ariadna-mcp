@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from .fsretry import replace_with_retry
-from .fs_safety import remove_path_safely
+from .fs_safety import directory_creation_is_safe, remove_path_safely
 
 # Выгрузка крупной типовой конфигурации — порядка 100 тыс. файлов и 10 ГБ;
 # умолчания с большим запасом, но конечные.
@@ -112,6 +112,11 @@ def extract_archive(fileobj: BinaryIO, filename: str, dest: Path,
     по умолчанию — родитель родителя dest.
     """
     dest = Path(dest)
+    root = Path(allowed_root) if allowed_root is not None else dest.parent.parent
+    if allowed_root is None:
+        root.mkdir(parents=True, exist_ok=True)
+    if not directory_creation_is_safe(dest.parent, root):
+        raise OSError(f'Каталог назначения вне разрешённой области: {dest.parent}')
     dest.parent.mkdir(parents=True, exist_ok=True)
     spooled = _spool(fileobj, dest.parent)
     staging = Path(tempfile.mkdtemp(prefix=f'.{dest.name}-', dir=dest.parent))
@@ -136,7 +141,6 @@ def extract_archive(fileobj: BinaryIO, filename: str, dest: Path,
         # Распакованные файлы сразу после записи проверяет антивирус —
         # переименование каталога и удаление старого на Windows ненадолго
         # падают с «Отказано в доступе» (см. fsretry).
-        root = Path(allowed_root) if allowed_root is not None else dest.parent.parent
         result = remove_path_safely(dest, root)
         if not result:
             raise OSError(result.reason or f'Не удалось удалить прежнюю выгрузку {dest}')

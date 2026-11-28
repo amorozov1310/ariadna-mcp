@@ -114,6 +114,7 @@ _REGISTRY_LOCKS = WeakValueDictionary()
 _REGISTRY_PROCESS_LOCKS = WeakValueDictionary()
 _REGISTRY_PROCESS_LOCKS_GUARD = threading.Lock()
 _REGISTRY_PROCESS_LOCK_LOCAL = threading.local()
+_REGISTRY_LOCK_TIMEOUT_SEC = 2.0
 
 # Повторы os.replace при записи реестра (Windows, см. _write_registry_file):
 # 10 попыток с паузой 20, 40, … мс — в сумме до ~0,9 с.
@@ -279,13 +280,22 @@ class ProjectManager:
                 if relative in migrated_files:
                     continue
                 new_file = help_root / relative
+                tmp_file = new_file.with_name(f'.{new_file.name}.{os.getpid()}.migrating')
                 try:
                     if not new_file.exists():
                         new_file.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(old_file, new_file)
+                        shutil.copy2(old_file, tmp_file)
+                        if tmp_file.stat().st_size != old_file.stat().st_size:
+                            raise OSError(f'Неполная копия файла справки {old_file}')
+                        os.replace(tmp_file, new_file)
                     migrated_files.add(relative)
                 except OSError:
                     logger.exception("Не удалось перенести старый файл справки %s", old_file)
+                finally:
+                    try:
+                        tmp_file.unlink(missing_ok=True)
+                    except OSError:
+                        logger.exception("Не удалось удалить временную копию справки %s", tmp_file)
             if migrated_files:
                 try:
                     manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -327,6 +337,9 @@ class ProjectManager:
         # (st_mtime_ns, st_size) projects.json на момент последней загрузки или
         # собственной записи; None — кэш не сверен с диском.
         self._registry_sig: tuple[int, int] | None = None
+        self._registry_error: str | None = None
+        self._registry_baseline: dict[str, dict] = {}
+        self._pending_baseline: set[str] = set()
         # Последняя сводка отличий по паре (проект, с чем, источник): (ключ,
         # BaseDiff) — см. _diff_between. На крупной конфигурации — секунды.
         self._base_diffs: OrderedDict[tuple, tuple] = OrderedDict()
@@ -470,17 +483,30 @@ class ProjectManager:
 
     @contextmanager
     def _registry_process_lock(self):
-        """Межпроцессная блокировка операций, меняющих набор проектов."""
+        """Межпроцессная блокировка операций, меняющих набор проектов.
+
+        На Docker Desktop/9p блокировки Windows и Linux не согласованы;
+        нативный сервер рядом с контейнером на том же data_dir не поддержан.
+        """
         path = self.data_dir / '.projects.lock'
         path.parent.mkdir(parents=True, exist_ok=True)
         key = str(path.resolve())
         with _REGISTRY_PROCESS_LOCKS_GUARD:
             local_lock = _REGISTRY_PROCESS_LOCKS.setdefault(key, threading.RLock())
-        with local_lock:
+        deadline = time.monotonic() + _REGISTRY_LOCK_TIMEOUT_SEC
+        if not local_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise TimeoutError('Не удалось получить блокировку реестра за отведённое время')
+        try:
             held = getattr(_REGISTRY_PROCESS_LOCK_LOCAL, 'held', None)
             if held is None:
                 held = _REGISTRY_PROCESS_LOCK_LOCAL.held = {}
             entry = held.get(key)
+            if entry is not None and (entry[2] != os.getpid() or
+                                      entry[3] != threading.get_ident()):
+                # threading.local наследуется fork-нутым процессом вместе с
+                # дескриптором, но право на реентрантный вход не наследуется.
+                held.pop(key, None)
+                entry = None
             outermost = entry is None
             if outermost:
                 handle = path.open('a+b')
@@ -492,14 +518,28 @@ class ProjectManager:
                             handle.write(b'0')
                             handle.flush()
                         handle.seek(0)
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                        while True:
+                            try:
+                                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                                break
+                            except OSError:
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError('Не удалось получить блокировку реестра за отведённое время')
+                                time.sleep(0.01)
                     else:
                         import fcntl
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                        while True:
+                            try:
+                                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError('Не удалось получить блокировку реестра за отведённое время')
+                                time.sleep(0.01)
                 except Exception:
                     handle.close()
                     raise
-                held[key] = [handle, 1]
+                held[key] = [handle, 1, os.getpid(), threading.get_ident()]
             else:
                 entry[1] += 1
             try:
@@ -510,14 +550,18 @@ class ProjectManager:
                 if not entry[1]:
                     handle = entry[0]
                     held.pop(key, None)
-                    if os.name == 'nt':
-                        import msvcrt
-                        handle.seek(0)
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                    handle.close()
+                    try:
+                        if os.name == 'nt':
+                            import msvcrt
+                            handle.seek(0)
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        handle.close()
+        finally:
+            local_lock.release()
 
     def _registry_signature(self) -> tuple[int, int] | None:
         try:
@@ -618,18 +662,39 @@ class ProjectManager:
                     project_ids_by_key[key] = pid
                     projects[pid] = project
                     migrated = migrated or dropped
-            except (json.JSONDecodeError, TypeError, AttributeError, OSError):
+            except (json.JSONDecodeError, TypeError, AttributeError, OSError, KeyError, ValueError) as exc:
+                migrated = False
+                self._registry_error = f'Повреждён projects.json: {exc}'
+                if read is not None:
+                    corrupt = self.registry_path.with_name(
+                        f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
+                    try:
+                        shutil.copy2(self.registry_path, corrupt)
+                    except OSError:
+                        logger.exception("Не удалось сохранить копию повреждённого projects.json")
+                logger.error("%s", self._registry_error)
                 if cached is not None:
                     # Файл, скорее всего, пишет другой процесс прямо сейчас.
                     # Пустой реестр здесь опасен: следующая запись затёрла бы
                     # им настоящий. Отдаём прежний кэш, повторим в следующий раз.
                     return cached
-                projects = {}
-                sig = None
+                self._registry = {}
+                self._registry_quarantined = {}
+                self._pending_project_deletions = set()
+                self._registry_sig = sig
+                self._registry_baseline = {}
+                self._pending_baseline = set()
+                return self._registry
+            self._registry_error = None
             self._registry = projects
             self._registry_quarantined = quarantined
             self._pending_project_deletions = pending_deletions
             self._registry_sig = sig
+            self._registry_baseline = {
+                pid: self._project_to_dict(project)
+                for pid, project in {**projects, **quarantined}.items()
+            }
+            self._pending_baseline = set(pending_deletions)
         else:
             self._registry = {}
             self._pending_project_deletions = set()
@@ -639,6 +704,7 @@ class ProjectManager:
             # Записать сразу, чтобы отброшенные поля не разбирались заново
             # при каждой загрузке.
             try:
+                self._registry_baseline = {}
                 self._save_registry()
             except OSError:
                 logger.exception("Не удалось записать обновлённый реестр проектов")
@@ -729,14 +795,70 @@ class ProjectManager:
         # Именно текущий кэш, без повторного _load_registry(): вызывающий уже
         # изменил в нём проект, а перечитывание (если файл успел поменять
         # другой процесс) выбросило бы эти изменения.
-        registry = self._registry if self._registry is not None else self._load_registry()
-        all_projects = dict(registry)
-        all_projects.update(self._registry_quarantined)
-        data = {'projects': {pid: self._project_to_dict(proj)
-                             for pid, proj in all_projects.items()},
-                'pending_deletions': sorted(self._pending_project_deletions)}
-        self._write_registry_file(data)
-        self._registry_sig = self._registry_signature()
+        with self._registry_process_lock():
+            if self._registry_error:
+                raise ValueError(self._registry_error)
+            current = self._registry if self._registry is not None else self._load_registry()
+            current_projects = dict(current)
+            current_projects.update(self._registry_quarantined)
+            serialized = {pid: self._project_to_dict(project)
+                          for pid, project in current_projects.items()}
+            read = self._read_registry_text(wait=self._registry_known())
+            if read is None:
+                disk = {'projects': {}, 'pending_deletions': []}
+            else:
+                try:
+                    disk = json.loads(read[1])
+                    if not isinstance(disk, dict) or not isinstance(disk.get('projects'), dict):
+                        raise ValueError('неверная структура реестра')
+                except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                    self._registry_error = f'Повреждён projects.json: {exc}'
+                    raise ValueError(self._registry_error) from exc
+            disk_projects = disk['projects']
+            try:
+                for pdata in disk_projects.values():
+                    self._project_from_dict(pdata)
+            except (TypeError, AttributeError, KeyError, ValueError) as exc:
+                self._registry_error = f'Повреждён projects.json: {exc}'
+                corrupt = self.registry_path.with_name(
+                    f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
+                try:
+                    shutil.copy2(self.registry_path, corrupt)
+                except OSError:
+                    logger.exception("Не удалось сохранить копию повреждённого projects.json")
+                raise ValueError(self._registry_error) from exc
+            # Применяем только изменения этого менеджера к самому свежему
+            # снимку под файловой блокировкой, сохраняя записи других процессов.
+            for pid in set(self._registry_baseline) - set(serialized):
+                disk_projects.pop(pid, None)
+            for pid, record in serialized.items():
+                if self._registry_baseline.get(pid) != record:
+                    disk_projects[pid] = record
+            pending = set(disk.get('pending_deletions', []))
+            pending.difference_update(self._pending_baseline - self._pending_project_deletions)
+            pending.update(self._pending_project_deletions - self._pending_baseline)
+            disk['pending_deletions'] = sorted(pending)
+            self._write_registry_file(disk)
+
+            # Кэш и подпись соответствуют именно опубликованному снимку.
+            written = json.loads(json.dumps(disk))
+            merged = {}
+            quarantined = {}
+            for pid, pdata in written['projects'].items():
+                project = current_projects.get(pid)
+                if project is None:
+                    project, _ = self._project_from_dict(pdata)
+                (quarantined if pid in self._registry_quarantined
+                 else merged)[pid] = project
+            self._registry = merged
+            self._registry_quarantined = quarantined
+            self._pending_project_deletions = set(written.get('pending_deletions', []))
+            self._registry_baseline = {
+                pid: self._project_to_dict(project)
+                for pid, project in {**merged, **quarantined}.items()
+            }
+            self._pending_baseline = set(self._pending_project_deletions)
+            self._registry_sig = self._registry_signature()
 
     def _save_project_to_disk(self, project_id: str, project: 'ProjectInfo | None' = None):
         """Записать результат переиндексации одного проекта, перечитав файл
@@ -751,10 +873,13 @@ class ProjectManager:
         диске, чтобы не потерять источник, добавленный через Web UI во время
         долгого прогона, и не вернуть удалённый.
         """
-        with self._registry_lock():
-            self._save_project_to_disk_locked(project_id, project)
+        with self._registry_process_lock():
+            with self._registry_lock():
+                self._save_project_to_disk_locked(project_id, project)
 
     def _save_project_to_disk_locked(self, project_id: str, project: 'ProjectInfo | None'):
+        if self._registry_error and self._registry is None:
+            raise ValueError(self._registry_error)
         if project is None:
             project = self._load_registry().get(project_id)
             if project is None:
@@ -770,6 +895,19 @@ class ProjectManager:
                 disk = json.loads(read[1])
             except (json.JSONDecodeError, TypeError):
                 disk = None
+        if read is not None and (not isinstance(disk, dict) or
+                                 not isinstance(disk.get('projects'), dict)):
+            corrupt = self.registry_path.with_name(
+                f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
+            try:
+                shutil.copy2(self.registry_path, corrupt)
+            except OSError:
+                logger.exception("Не удалось сохранить копию повреждённого projects.json")
+            if self._registry is None:
+                self._registry_error = 'Повреждён projects.json: неверная структура реестра'
+                raise ValueError(self._registry_error)
+            logger.error("Повреждён projects.json; сохраняю запись проекта из действующего кэша")
+            disk = None
         if not isinstance(disk, dict):
             if self._registry:
                 logger.warning("projects.json недоступен при записи проекта %s — за основу "
@@ -862,27 +1000,26 @@ class ProjectManager:
         return registry[project_id]
 
     def update_project(self, project_id: str, **kwargs) -> ProjectInfo:
-        """Update project fields (name, description, status)."""
-        with self._registry_lock():
-            project = self.get_project(project_id)
-            previous = {}
-            for key, value in kwargs.items():
-                if hasattr(project, key) and key not in ('id', 'created_at', 'sources', 'index_stats'):
-                    previous[key] = getattr(project, key)
-                    setattr(project, key, value)
-            try:
-                self._save_registry()
-            except Exception:
-                for key, value in previous.items():
-                    setattr(project, key, value)
-                raise
-            selected_help_version = self.platform_help_version(project_id) if 'platform_version' in kwargs else None
-            if selected_help_version is not None:
-                # Выбор ZIP должен следовать за тем же обновлением реестра.
-                # Иначе два параллельных update_project могут записать выбор
-                # в обратном порядке после снятия блокировки.
-                from .platform_check import select_report_version
-                select_report_version(self._index_path(project_id), selected_help_version)
+        """Обновить поля проекта, синхронизируя реестр с другими процессами."""
+        with self._registry_process_lock():
+            with self._registry_lock():
+                project = self.get_project(project_id)
+                previous = {}
+                for key, value in kwargs.items():
+                    if hasattr(project, key) and key not in ('id', 'created_at', 'sources', 'index_stats'):
+                        previous[key] = getattr(project, key)
+                        setattr(project, key, value)
+                try:
+                    self._save_registry()
+                except Exception:
+                    for key, value in previous.items():
+                        setattr(project, key, value)
+                    raise
+                selected_help_version = self.platform_help_version(project_id) if 'platform_version' in kwargs else None
+                if selected_help_version is not None:
+                    # Порядок блокировок: реестр → пул БД → _REPORTS_LOCK.
+                    from .platform_check import select_report_version
+                    select_report_version(self._index_path(project_id), selected_help_version)
         return project
 
     @contextmanager
@@ -893,6 +1030,7 @@ class ProjectManager:
         время прогона оно могло оставить в индексе строки уже удалённого
         источника (индексатор дописал их после чистки). Ждать прогон нельзя —
         он идёт минутами, поэтому отказ с ReindexInProgressError."""
+        project_id = self._canonical_project_id(project_id)
         lock = self._reindex_lock(project_id)
         if not lock.acquire(blocking=False):
             raise ReindexInProgressError(project_id)
@@ -1018,7 +1156,15 @@ class ProjectManager:
             roots_now = list(self._protected_project_roots(exclude=project_id))
             for pid in registry_now:
                 if pid != project_id:
-                    roots_now.extend((self.projects_dir / pid, current_index_root / pid))
+                    roots_now.append(self.projects_dir / pid)
+                    if (self.index_dir is not None and pid.casefold() == 'reports'):
+                        # Старый reports — общий родитель архивов, поэтому
+                        # защищаем только файлы индекса одноимённого проекта.
+                        roots_now.extend(current_index_root / pid / name for name in
+                                         ('index.db', 'index.db-wal', 'index.db-shm',
+                                          'index.db-journal'))
+                    else:
+                        roots_now.append(current_index_root / pid)
             return tuple(dict.fromkeys(roots_now))
 
         def remove_live(path, root, *, recursive=True):
@@ -1158,7 +1304,17 @@ class ProjectManager:
     # SOURCE MANAGEMENT
     # ============================================
 
-    def add_source(
+    def add_source(self, project_id: str, source_id: str, label: str,
+                   source_type: str = 'main', xml_archive: BinaryIO | None = None,
+                   xml_archive_filename: str = '') -> SourceInfo:
+        # ID резервации согласуется между менеджерами через тот же замок реестра.
+        reservation = (project_id.casefold(), source_id.casefold())
+        if reservation in self._source_reservations:
+            raise ValueError(f"Источник '{source_id}' уже добавляется в проект '{project_id}'")
+        with self._registry_process_lock():
+            return self._add_source_locked(project_id, source_id, label, source_type,
+                                           xml_archive, xml_archive_filename)
+    def _add_source_locked(
         self,
         project_id: str,
         source_id: str,
@@ -2048,11 +2204,11 @@ class ProjectManager:
             ids = tuple(dict.fromkeys((*self._registry, *self._registry_quarantined)))
             selected_version = next((project.platform_version for pid, project in self._registry.items()
                                      if pid == project_id), '')
-        if selected_version:
-            # Выбор версии хранится в projects.json; восстановим LRU и связь
-            # с архивом после перезапуска процесса.
-            from .platform_check import select_report_version
-            select_report_version(self._index_path(project_id), selected_version)
+            if selected_version:
+                # Выбор версии хранится в projects.json; восстанавливаем LRU
+                # до снятия блокировки, чтобы старый снимок не затёр новый.
+                from .platform_check import select_report_version
+                select_report_version(self._index_path(project_id), selected_version)
         roots = []
         for pid in ids:
             if pid == project_id:
@@ -3081,6 +3237,7 @@ class ProjectManager:
         index_state). status='error' (и текст в 'error') — начать не
         удалось, поток не запущен.
         """
+        project_id = self._canonical_project_id(project_id)
         lock = self._reindex_lock(project_id)
         if not lock.acquire(blocking=False):
             return {'status': 'already_running', 'project_id': project_id}
@@ -3115,9 +3272,16 @@ class ProjectManager:
                         project.status = 'error'
                         self._set_index_error(project_id, 'Не удалось завершить фоновую переиндексацию')
                         self._save_project_to_disk(project_id, project)
-                        self.get_db(project_id).update_state(status='error', progress_phase='')
                 except Exception:
-                    logger.exception("Не удалось завершить статус фоновой переиндексации %s", project_id)
+                    logger.exception("Не удалось записать статус реестра после сбоя переиндексации %s", project_id)
+                for attempt in range(2):
+                    try:
+                        self.get_db(project_id).update_state(status='error', progress_phase='')
+                        break
+                    except Exception:
+                        logger.exception("Не удалось записать статус SQLite переиндексации %s", project_id)
+                        if attempt == 0:
+                            time.sleep(0.02)
                 logger.exception("Фоновая переиндексация проекта %s (источник %s) упала",
                                  project_id, source_id or 'все')
             finally:
@@ -3132,7 +3296,24 @@ class ProjectManager:
         thread = threading.Thread(target=_run, daemon=True, name=f'reindex-{project_id}')
         with self._base_diff_lock:
             self._reindexing.add(thread)
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            with self._base_diff_lock:
+                self._reindexing.discard(thread)
+            lock.release()
+            try:
+                project = self.get_project(project_id)
+                if project.status == 'indexing':
+                    project.status = 'error'
+                    self._save_project_to_disk(project_id, project)
+            except Exception:
+                logger.exception("Не удалось сбросить статус после отказа запуска reindex %s", project_id)
+            try:
+                self.get_db(project_id).update_state(status='error', progress_phase='')
+            except Exception:
+                logger.exception("Не удалось сбросить статус SQLite после отказа запуска reindex %s", project_id)
+            raise
         return {'status': 'started', 'project_id': project_id}
 
     def reset_stale_indexing(self) -> list[str]:
@@ -3229,13 +3410,23 @@ class ProjectManager:
         """Process-wide reindex lock for this (data_dir, project_id) — see
         the module-level _REINDEX_LOCKS comment for why it is per process
         and per project rather than per instance (Этап 4/D7)."""
-        key = (str(self.data_dir), project_id)
+        project_id = self._canonical_project_id(project_id)
+        key = (str(self.data_dir.resolve()), project_id.casefold())
         with _REINDEX_LOCKS_GUARD:
             lock = _REINDEX_LOCKS.get(key)
             if lock is None:
                 lock = threading.Lock()
                 _REINDEX_LOCKS[key] = lock
             return lock
+
+    def _canonical_project_id(self, project_id: str) -> str:
+        """Вернуть физическое написание ID из реестра до захвата блокировки."""
+        try:
+            registry = self._load_registry()
+        except Exception:
+            return project_id
+        return next((stored for stored in registry
+                     if stored.casefold() == str(project_id).casefold()), project_id)
 
     @staticmethod
     def _full_reparse_reason(db: Database, source_id: str, state: dict | None,

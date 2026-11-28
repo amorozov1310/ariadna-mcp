@@ -47,7 +47,9 @@ async def project_create(
 ):
     pm = get_pm()
     try:
-        pm.create_project(project_id, name, description)
+        await run_in_threadpool(pm.create_project, project_id, name, description)
+    except TimeoutError as e:
+        raise HTTPException(409, str(e)) from e
     except (ValueError, OSError) as e:
         raise HTTPException(400, str(e))
     return RedirectResponse(f"/projects/{project_id}", status_code=303)
@@ -339,6 +341,8 @@ async def delete_project(project_id: str):
     pm = get_pm()
     try:
         deleted = await run_in_threadpool(pm.delete_project, project_id)
+    except TimeoutError as e:
+        raise HTTPException(409, str(e)) from e
     except ReindexInProgressError as e:
         raise HTTPException(409, f"Нельзя удалить проект: {e}")
     except ProjectFilesNotRemovedError as e:
@@ -369,6 +373,8 @@ async def delete_project_post(project_id: str):
     pm = get_pm()
     try:
         deleted = await run_in_threadpool(pm.delete_project, project_id)
+    except TimeoutError as e:
+        raise HTTPException(409, str(e)) from e
     except ReindexInProgressError as e:
         raise HTTPException(409, f"Нельзя удалить проект: {e}")
     except ProjectFilesNotRemovedError as e:
