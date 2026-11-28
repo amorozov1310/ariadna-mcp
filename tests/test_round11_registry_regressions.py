@@ -84,6 +84,40 @@ def test_delete_uses_same_reindex_key_for_case_alias(tmp_path):
         pm.close_all()
 
 
+def test_delete_casefold_duplicate_uses_registry_spelling_and_keeps_survivor(tmp_path):
+    import copy
+
+    seed = ProjectManager(str(tmp_path))
+    try:
+        template = seed._project_to_dict(seed.create_project('seed', 'Seed'))
+        first = copy.deepcopy(template)
+        first.update(id='Example', name='First')
+        second = copy.deepcopy(template)
+        second.update(id='example', name='Second')
+        seed._write_registry_file({'projects': {'Example': first, 'example': second},
+                                   'pending_deletions': []})
+        for project_id in ('Example', 'example'):
+            directory = seed.projects_dir / project_id
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / f'{project_id}.marker').write_text(project_id, encoding='utf-8')
+    finally:
+        seed.close_all()
+
+    pm = ProjectManager(str(tmp_path))
+    try:
+        assert pm.delete_project('Example') is True
+        saved = json.loads(pm.registry_path.read_text(encoding='utf-8'))
+        assert list(saved['projects']) == ['example']
+        assert saved['pending_deletions'] == []
+        projects = pm.list_projects()
+        assert [project.id for project in projects] == ['example']
+        assert (pm.projects_dir / 'example' / 'example.marker').read_text(encoding='utf-8') == 'example'
+        if (pm.projects_dir / 'Example').resolve() != (pm.projects_dir / 'example').resolve():
+            assert not (pm.projects_dir / 'Example').exists()
+    finally:
+        pm.close_all()
+
+
 def test_registry_lock_wait_has_deadline(tmp_path):
     pm = ProjectManager(str(tmp_path))
     entered = threading.Event()

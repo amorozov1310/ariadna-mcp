@@ -1084,13 +1084,9 @@ class ProjectManager:
         service_root = self.index_dir or self.data_dir
         service_reports_root = service_root / 'reports'
         report_dir = current_index_root / '.ariadna-service' / 'reports' / project_id
+        preserve_shared_paths = False
         with self._registry_lock():
             registry = self._load_registry()
-            quarantined = next((pid for pid in self._registry_quarantined
-                                if pid.casefold() == project_id.casefold()), None)
-            if quarantined is not None:
-                raise ValueError(f"Нельзя удалить проект '{project_id}', пока в projects.json "
-                                 f"есть конфликтующая запись '{quarantined}'. Исправьте конфликт вручную.")
             registered_id = next((pid for pid in registry
                                   if pid.casefold() == project_id.casefold()), None)
             pending_id = next((pid for pid in self._pending_project_deletions
@@ -1115,6 +1111,23 @@ class ProjectManager:
             if conflicting is not None:
                 raise ValueError(f"Нельзя удалить проект '{physical_id}': его каталог совпадает "
                                  f"с каталогом проекта '{conflicting}'. Исправьте projects.json.")
+            for pid in self._registry_quarantined:
+                if pid == physical_id:
+                    continue
+                other_project_path = self.projects_dir / pid
+                other_index_path = current_index_root / pid
+                shares_path = (
+                    _resolved_path(other_project_path) == _resolved_path(project_dir) or
+                    _resolved_path(other_index_path) == project_index_path
+                )
+                if not shares_path:
+                    continue
+                if pid.casefold() != physical_id.casefold():
+                    raise ValueError(f"Нельзя удалить проект '{physical_id}': его каталог совпадает "
+                                     f"с каталогом проекта '{pid}'. Исправьте projects.json.")
+                # На нечувствительной к регистру ФС обе записи указывают на один каталог.
+                # Убираем одну запись из реестра, сохраняя общие файлы для оставшегося проекта.
+                preserve_shared_paths = True
             legacy_report_dir = self._legacy_report_directory(physical_id)
             report_dir = current_index_root / '.ariadna-service' / 'reports' / physical_id
             registered = registered_id is not None
@@ -1182,7 +1195,7 @@ class ProjectManager:
         old_index_parent = self._index_path(physical_id, legacy=True).parent
         if old_index_parent not in (index_parent, self.platform_help.root, service_reports_root):
             cleanup_dirs.append(old_index_parent)
-        for directory in cleanup_dirs:
+        for directory in (() if preserve_shared_paths else cleanup_dirs):
             if directory == old_index_parent:
                 cleanup_root = self.projects_dir
             elif directory == index_parent:
@@ -1203,7 +1216,8 @@ class ProjectManager:
 
         # Каталоги проекта удаляются рекурсивно только если они строго внутри
         # корня и не являются предком служебного каталога или другого проекта.
-        candidates = (project_dir, index_parent, legacy_report_dir, report_dir)
+        candidates = (() if preserve_shared_paths else
+                      (project_dir, index_parent, legacy_report_dir, report_dir))
         service_paths = (self.platform_help.root, service_reports_root,
                          service_root / '.ariadna-service')
         other_project_paths = [self.projects_dir / pid for pid in registry]
@@ -1281,20 +1295,20 @@ class ProjectManager:
 
         Database.forget_schema_lock(str(self._index_path(physical_id)))
         with self._registry_lock():
-            pending_id = next((pid for pid in self._pending_project_deletions
-                               if pid.casefold() == physical_id.casefold()), None)
+            pending_id = physical_id if physical_id in self._pending_project_deletions else None
             if pending_id is not None:
                 try:
                     # Финализируем только свой резерв на основании свежего файла:
                     # полный кэш этого процесса мог пропустить чужую запись.
                     disk = json.loads(self.registry_path.read_text(encoding='utf-8'))
                     pending = disk.get('pending_deletions', [])
-                    disk['pending_deletions'] = [pid for pid in pending
-                                                 if not (isinstance(pid, str) and
-                                                         pid.casefold() == pending_id.casefold())]
+                    disk['pending_deletions'] = [pid for pid in pending if pid != pending_id]
                     self._write_registry_file(disk)
                     self._pending_project_deletions.discard(pending_id)
-                    self._registry_sig = self._registry_signature()
+                    # После удаления первого casefold-конфликта прежняя карантинная запись
+                    # становится обычным проектом; перечитываем опубликованный файл.
+                    self._registry_sig = None
+                    self._load_registry()
                 except Exception as exc:
                     raise ProjectFilesNotRemovedError(project_id, self._index_path(physical_id).parent,
                                                       exc) from exc

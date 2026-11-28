@@ -610,6 +610,8 @@ def test_casefold_conflicts_in_legacy_registry_are_logged_and_quarantined(tmp_pa
             'Capital': pm._project_to_dict(first),
             'capital': {**pm._project_to_dict(first), 'id': 'capital', 'name': 'capital'},
         }}
+        (pm.projects_dir / 'capital').mkdir(parents=True, exist_ok=True)
+        (pm.projects_dir / 'capital' / 'survivor.marker').write_text('capital', encoding='utf-8')
         pm.registry_path.write_text(json.dumps(data), encoding='utf-8')
         pm._registry = None
         projects = pm.list_projects()
@@ -618,8 +620,12 @@ def test_casefold_conflicts_in_legacy_registry_are_logged_and_quarantined(tmp_pa
         assert 'capital' in json.loads(pm.registry_path.read_text(encoding='utf-8'))['projects']
         with pytest.raises(ValueError, match='исправьте projects.json'):
             pm._index_path('capital')
-        with pytest.raises(ValueError, match='conflict|конфликт'):
-            pm.delete_project('Capital')
+        assert pm.delete_project('Capital') is True
+        saved = json.loads(pm.registry_path.read_text(encoding='utf-8'))
+        assert list(saved['projects']) == ['capital']
+        assert saved['pending_deletions'] == []
+        assert [project.id for project in pm.list_projects()] == ['capital']
+        assert (pm.projects_dir / 'capital' / 'survivor.marker').read_text(encoding='utf-8') == 'capital'
     finally:
         pm.close_all()
 
