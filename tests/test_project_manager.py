@@ -192,7 +192,14 @@ def test_registration_waits_until_project_file_cleanup_finishes(tmp_path, monkey
     pm.close_all()
 
 
-def test_other_process_registration_waits_for_project_deletion(tmp_path, monkeypatch):
+def test_other_process_registration_rejected_during_project_deletion(tmp_path, monkeypatch):
+    """Второй процесс, стартовавший, пока первый удаляет проект, работает
+    только на чтение (R1): его регистрация отклоняется единым отказом, файл
+    реестра он не меняет, а удаление первого процесса завершается штатно.
+
+    Прежняя версия теста ждала от второго процесса «дождаться удаления и
+    записать» — это блокировка на операцию, которую ADR 0004 явно отклоняет
+    (R1: владение на время жизни процесса, второй процесс не пишет)."""
     from src.core import project_manager as project_manager_module
 
     pm = ProjectManager(str(tmp_path))
@@ -213,21 +220,27 @@ def test_other_process_registration_waits_for_project_deletion(tmp_path, monkeyp
     child = None
     try:
         assert entered_delete.wait(5)
-        code = ("from src.core.project_manager import ProjectManager; "
-                "pm=ProjectManager(r'" + str(tmp_path) + "'); "
-                "pm.create_project('foreign', 'Foreign'); print('registered', flush=True); "
-                "pm.close_all()")
+        code = "\n".join([
+            "from src.core.project_manager import ProjectManager, RegistryWriteBlocked",
+            "pm = ProjectManager(r'" + str(tmp_path) + "')",
+            "print('readonly', pm.registry_readonly, flush=True)",
+            "try:",
+            "    pm.create_project('foreign', 'Foreign')",
+            "    print('registered', flush=True)",
+            "except RegistryWriteBlocked:",
+            "    print('blocked', flush=True)",
+            "pm.close_all()",
+        ])
         child = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True)
-        time.sleep(0.3)
-        assert child.poll() is None
         finish_delete.set()
-        stdout, stderr = child.communicate(timeout=10)
+        stdout, stderr = child.communicate(timeout=20)
         assert child.returncode == 0, stderr
-        assert 'registered' in stdout
+        assert 'readonly True' in stdout
+        assert 'blocked' in stdout and 'registered' not in stdout
         deleting.join(10)
         assert not deleting.is_alive()
-        assert [project.id for project in pm.list_projects()] == ['foreign']
+        assert [project.id for project in pm.list_projects()] == []
     finally:
         finish_delete.set()
         if child is not None and child.poll() is None:
@@ -435,7 +448,8 @@ def test_help_migration_resumes_partial_copy_and_skips_report_archives(tmp_path)
     assert (new_version / 'partial-copy').read_text(encoding='utf-8') == 'partial'
     assert not (new_version / 'platform-check.zip').exists()
     # В манифест миграции попала только полностью скопированная справка.
-    manifest = json.loads((new_version / '.legacy-migration.json').read_text(encoding='utf-8'))
+    manifest_path = new_version.parent / '.legacy-migration.json'
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
     assert manifest == ['8.3.27.1/help.db']
     pm.close_all()
 
