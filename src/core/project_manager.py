@@ -1238,11 +1238,15 @@ class ProjectManager:
         Во время переиндексации выбрасывается ReindexInProgressError и ничего
         не удаляется. Повторное удаление отсутствующего проекта безопасно.
         """
+        # R1: процесс без владения каталогом data/ отклоняется до файловой
+        # работы. Порядок замков (R5) «реестр → файловый» обеспечивают секции
+        # _delete_project_locked: реестровый замок берётся только вокруг правок
+        # реестра, а файловые фазы (_retire_project_db дожидается открытия БД,
+        # которое само берёт реестровый замок) идут без него — иначе тупик
+        # «удаление ждёт открытие, открытие ждёт реестровый замок».
+        self._ensure_writable()
         with self._no_reindex(project_id):
-            # Порядок замков — «реестр → файловый» (R5).
-            with self._registry_lock():
-                with self._registry_process_lock():
-                    return self._delete_project(project_id)
+            return self._delete_project(project_id)
 
     def _delete_project(self, project_id: str) -> bool:
         with self._registry_lock():
