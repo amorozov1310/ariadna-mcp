@@ -2026,6 +2026,22 @@ def test_deleted_help_version_and_project_release_archive_bookkeeping(project, m
     assert not archived.exists()
 
 
+def test_forget_report_version_removes_all_archives_for_version(tmp_path):
+    version = '8.3.12.4'
+    directory = tmp_path / '.ariadna-service' / 'reports' / 'p'
+    directory.mkdir(parents=True)
+    archives = [directory / f'platform-check-{letter * 64}.zip' for letter in ('a', 'b')]
+    for path in archives:
+        with ZipFile(path, 'w') as archive:
+            archive.writestr('report.json', json.dumps(['key', version, 'default', version]))
+        platform_check._record_report_archive(path, version)
+
+    result = platform_check.forget_report_version(version, allowed_root=tmp_path)
+
+    assert result
+    assert not any(path.exists() for path in archives)
+
+
 def test_selected_report_archive_is_recent_for_lru_pruning(project):
     pm, _ = project
     assert 'НесуществующийВызов()' in _ready_check(pm)
