@@ -16,6 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.core.archives import UnsafeArchiveError, extract_archive
+from src.core import archives
 from src.core.project_manager import ProjectManager
 
 
@@ -71,6 +72,20 @@ def test_valid_zip_and_tar_are_extracted(root):
                     'x.tar.gz', root / 't')
     assert (root / 't' / 'CommonModules' / 'M' / 'Ext' / 'Module.bsl').read_bytes() == b'code'
     assert _leftovers(root) == []
+
+
+def test_extract_checks_allowed_root_before_spooling(root, monkeypatch):
+    allowed = root / 'allowed'
+    allowed.mkdir()
+    destination = root / 'outside' / 'project' / 'xml'
+
+    def unexpected_spool(*args, **kwargs):
+        pytest.fail('архив нельзя сохранять до проверки allowed_root')
+
+    monkeypatch.setattr(archives, '_spool', unexpected_spool)
+    with pytest.raises(OSError, match='Каталог назначения'):
+        extract_archive(_zip({'a.xml': b'1'}), 'x.zip', destination, allowed_root=allowed)
+    assert not (root / 'outside').exists()
 
 
 def test_unknown_extension_is_detected(root):
