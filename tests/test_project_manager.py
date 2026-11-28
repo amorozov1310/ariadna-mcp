@@ -420,15 +420,23 @@ def test_help_migration_resumes_partial_copy_and_skips_report_archives(tmp_path)
     data, indexes = tmp_path / 'data', tmp_path / 'index'
     legacy = indexes / 'platform-help' / '8.3.27.1'
     legacy.mkdir(parents=True)
-    (legacy / 'help.db').write_bytes(b'help')
+    payload = b'complete-help-payload'
+    (legacy / 'help.db').write_bytes(payload)
     (legacy / 'platform-check.zip').write_bytes(b'project report')
     new_version = indexes / '.ariadna-service' / 'platform-help' / '8.3.27.1'
     new_version.mkdir(parents=True)
+    # Оборванная копия help.db (размер не совпадает с источником) — R10:
+    # миграция копирует файл заново до полного размера, а не пропускает его.
+    (new_version / 'help.db').write_bytes(payload[:4])
+    # Файл, которого нет в старом хранилище, миграция не трогает.
     (new_version / 'partial-copy').write_text('partial', encoding='utf-8')
     pm = ProjectManager(str(data), index_dir=str(indexes))
-    assert (new_version / 'help.db').read_bytes() == b'help'
+    assert (new_version / 'help.db').read_bytes() == payload
     assert (new_version / 'partial-copy').read_text(encoding='utf-8') == 'partial'
     assert not (new_version / 'platform-check.zip').exists()
+    # В манифест миграции попала только полностью скопированная справка.
+    manifest = json.loads((new_version / '.legacy-migration.json').read_text(encoding='utf-8'))
+    assert manifest == ['8.3.27.1/help.db']
     pm.close_all()
 
 

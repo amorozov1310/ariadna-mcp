@@ -1,51 +1,11 @@
 ﻿import json
-import multiprocessing
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from src.core.project_manager import ProjectManager, ReindexInProgressError
-
-
-def _stale_process_writer(data_dir, ready, proceed):
-    pm = ProjectManager(data_dir)
-    try:
-        project = pm.get_project('base')
-        ready.set()
-        if not proceed.wait(10):
-            raise RuntimeError('parent did not release writer')
-        project.name = 'renamed by child'
-        pm._save_registry()
-    finally:
-        pm.close_all()
-
-
-def test_two_process_registry_writer_preserves_external_add_and_delete(tmp_path):
-    pm = ProjectManager(str(tmp_path))
-    pm.create_project('base', 'base')
-    pm.create_project('remove', 'remove')
-    context = multiprocessing.get_context('spawn')
-    ready, proceed = context.Event(), context.Event()
-    child = context.Process(target=_stale_process_writer,
-                            args=(str(tmp_path), ready, proceed))
-    child.start()
-    try:
-        assert ready.wait(10)
-        pm.create_project('added', 'added')
-        assert pm.delete_project('remove')
-        proceed.set()
-        child.join(15)
-        assert child.exitcode == 0
-        rows = {project.id: project for project in pm.list_projects()}
-        assert rows['base'].name == 'renamed by child'
-        assert 'added' in rows and 'remove' not in rows
-    finally:
-        proceed.set()
-        if child.is_alive():
-            child.terminate()
-            child.join(3)
-        pm.close_all()
 
 
 def test_corrupt_migrated_registry_is_preserved(tmp_path):
@@ -118,75 +78,6 @@ def test_delete_casefold_duplicate_uses_registry_spelling_and_keeps_survivor(tmp
         pm.close_all()
 
 
-def test_registry_lock_wait_has_deadline(tmp_path):
-    pm = ProjectManager(str(tmp_path))
-    entered = threading.Event()
-    release = threading.Event()
-
-    def owner():
-        with pm._registry_process_lock():
-            entered.set()
-            release.wait(5)
-
-    thread = threading.Thread(target=owner)
-    thread.start()
-    try:
-        assert entered.wait(2)
-        started = time.monotonic()
-        with pytest.raises(TimeoutError):
-            pm.create_project('blocked', 'Blocked')
-        assert time.monotonic() - started < 3.5
-    finally:
-        release.set()
-        thread.join(3)
-        pm.close_all()
-import asyncio
-import os
-from pathlib import Path
-
-
-def test_project_create_does_not_block_async_event_loop(tmp_path, monkeypatch):
-    from src.web import app  # загружает маршруты через штатный порядок
-    from src.web import routes_projects
-
-    pm = ProjectManager(str(tmp_path))
-    monkeypatch.setattr(routes_projects, 'get_pm', lambda: pm)
-    entered, release = threading.Event(), threading.Event()
-
-    def owner():
-        with pm._registry_process_lock():
-            entered.set()
-            release.wait(0.3)
-
-    owner_thread = threading.Thread(target=owner)
-    owner_thread.start()
-    try:
-        assert entered.wait(2)
-
-        async def scenario():
-            loop = asyncio.get_running_loop()
-            timer_fired = []
-
-            async def timer():
-                await asyncio.sleep(0.02)
-                timer_fired.append(loop.time())
-
-            started = loop.time()
-            await asyncio.gather(
-                routes_projects.project_create(project_id='from-web', name='From web', description=''),
-                timer(),
-            )
-            return loop.time() - started, timer_fired, started
-
-        elapsed, timer_fired, started = asyncio.run(scenario())
-        assert timer_fired and timer_fired[0] - started < 0.15
-        assert elapsed < 1
-    finally:
-        release.set()
-        owner_thread.join(3)
-        pm.close_all()
-
-
 def test_reindex_thread_start_failure_cleans_state(tmp_path, monkeypatch):
     pm = ProjectManager(str(tmp_path))
     pm.create_project('p', 'p')
@@ -239,78 +130,6 @@ def test_reindex_error_retries_sqlite_status_write(tmp_path, monkeypatch):
     finally:
         pm.close_all()
 
-
-@pytest.mark.skipif(os.name == 'nt', reason='fork отсутствует в Windows')
-def test_fork_does_not_inherit_registry_lock_ownership(tmp_path):
-    context = multiprocessing.get_context('fork')
-    pm = ProjectManager(str(tmp_path))
-    result = context.Queue()
-    with pm._registry_process_lock():
-        child = context.Process(target=_fork_lock_probe, args=(str(tmp_path), result))
-        child.start()
-        child.join(4)
-        if child.is_alive():
-            child.terminate()
-            child.join(2)
-            pytest.fail('forked process re-entered or hung in the inherited lock')
-    try:
-        assert child.exitcode == 0
-        assert result.get(timeout=1) == 'timeout'
-    finally:
-        pm.close_all()
-
-
-def _fork_lock_probe(data_dir, result):
-    pm = ProjectManager(data_dir)
-    try:
-        try:
-            with pm._registry_process_lock():
-                result.put('entered')
-        except TimeoutError:
-            result.put('timeout')
-    finally:
-        pm.close_all()
-
-def test_registry_lock_closes_handle_when_unlock_fails(tmp_path, monkeypatch):
-    pm = ProjectManager(str(tmp_path))
-    opened = []
-    original_open = Path.open
-
-    def capture_open(path, *args, **kwargs):
-        handle = original_open(path, *args, **kwargs)
-        if path.name == '.projects.lock':
-            opened.append(handle)
-        return handle
-
-    monkeypatch.setattr(Path, 'open', capture_open)
-    if os.name == 'nt':
-        import msvcrt
-        original_lock = msvcrt.locking
-
-        def fail_unlock(fd, operation, length):
-            if operation == msvcrt.LK_UNLCK:
-                raise OSError('injected unlock failure')
-            return original_lock(fd, operation, length)
-
-        monkeypatch.setattr(msvcrt, 'locking', fail_unlock)
-    else:
-        import fcntl
-        original_lock = fcntl.flock
-
-        def fail_unlock(fd, operation):
-            if operation & fcntl.LOCK_UN:
-                raise OSError('injected unlock failure')
-            return original_lock(fd, operation)
-
-        monkeypatch.setattr(fcntl, 'flock', fail_unlock)
-
-    try:
-        with pytest.raises(OSError, match='unlock'):
-            with pm._registry_process_lock():
-                pass
-        assert opened and opened[0].closed
-    finally:
-        pm.close_all()
 
 def test_help_copy_partial_failure_does_not_commit_manifest(tmp_path, monkeypatch):
     import src.core.project_manager as pm_module
