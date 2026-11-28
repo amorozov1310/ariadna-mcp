@@ -608,9 +608,22 @@ class ProjectManager:
         key = str(path.resolve())
         with _REGISTRY_LIFETIME_LOCKS_GUARD:
             entry = _REGISTRY_LIFETIME_LOCKS.get(key)
-            if entry is not None:
+            if entry is not None and entry.get('pid') == os.getpid():
                 entry['count'] += 1
                 return
+            if entry is not None:
+                # fork(): словарь владения унаследован от родителя вместе с
+                # дескриптором, но владение ребёнку не передаётся — он берёт
+                # замок как новый процесс (и, пока родитель жив, получает
+                # отказ и режим только чтения). Унаследованную копию
+                # дескриптора закрываем: у родителя своя, flock остаётся за
+                # родительским описанием файла.
+                inherited = entry['handle']
+                _REGISTRY_LIFETIME_LOCKS.pop(key, None)
+                try:
+                    _close_lock_handle(inherited)
+                except OSError:
+                    pass
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             if os.name == 'nt':
@@ -660,7 +673,8 @@ class ProjectManager:
                                        "файловой системой (%s) — деградированный режим без "
                                        "межпроцессного замка", path, exc)
                         with _REGISTRY_LIFETIME_LOCKS_GUARD:
-                            _REGISTRY_LIFETIME_LOCKS[key] = {'handle': handle, 'count': 1}
+                            _REGISTRY_LIFETIME_LOCKS[key] = {'handle': handle, 'count': 1,
+                                                             'pid': os.getpid()}
                         return
         except (TimeoutError, OSError):
             try:
@@ -672,7 +686,8 @@ class ProjectManager:
             logger.error("%s (каталог %s)", REGISTRY_WRITE_BLOCKED_TEXT, self.data_dir)
             return
         with _REGISTRY_LIFETIME_LOCKS_GUARD:
-            _REGISTRY_LIFETIME_LOCKS[key] = {'handle': handle, 'count': 1}
+            _REGISTRY_LIFETIME_LOCKS[key] = {'handle': handle, 'count': 1,
+                                             'pid': os.getpid()}
 
     def _release_registry_lifetime_lock(self) -> None:
         """Снять владение каталогом data/ (R1) — когда close_all() позвал

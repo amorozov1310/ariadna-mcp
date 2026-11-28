@@ -338,3 +338,182 @@ def test_delete_waits_bounded_for_report_jobs(tmp_path, monkeypatch):
         stop.set()
         job.join(3)
         pm.close_all()
+
+
+# ─────────── БЛ-5 / С-1 / fork: свойства прежних тестов ─────────────────────
+# Адаптация тестов посерийной блокировки к модели владения (R1): дедлайн
+# ожидания, неблокирование event loop, закрытие дескриптора при падении
+# unlock и непередача владения дочернему процессу после fork().
+
+def test_lifetime_lock_wait_has_deadline(tmp_path, monkeypatch):
+    """Занятый .projects.lock: старт отдаёт режим только чтения не позже
+    ограниченного ожидания (БЛ-5), а не ждёт вечно."""
+    import src.core.project_manager as pm_module
+
+    if os.name == 'nt':
+        import msvcrt
+
+        def always_busy(fd, operation, length):
+            raise OSError(13, 'lock conflict')
+
+        monkeypatch.setattr(msvcrt, 'locking', always_busy)
+    else:
+        import fcntl
+
+        def always_busy(fd, operation):
+            raise BlockingIOError('lock conflict')
+
+        monkeypatch.setattr(fcntl, 'flock', always_busy)
+
+    started = time.monotonic()
+    pm = ProjectManager(str(tmp_path))
+    elapsed = time.monotonic() - started
+    assert pm.registry_readonly is True
+    assert elapsed >= pm_module._REGISTRY_LOCK_TIMEOUT_SEC - 0.1
+    assert elapsed < 3.5
+    # Чтение работает, запись отклоняется.
+    assert pm.list_projects() == []
+    with pytest.raises(RegistryWriteBlocked):
+        pm.create_project('blocked', 'Blocked')
+    pm.close_all()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='fork отсутствует в Windows')
+def test_fork_does_not_inherit_registry_lock_ownership(tmp_path):
+    """Дочерний процесс после fork() не считает себя владельцем каталога
+    данных: унаследованная запись владения не передаётся, замок остаётся за
+    родителем, ребёнок — только чтение."""
+    context = multiprocessing.get_context('fork')
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('base', 'base')
+    result = context.Queue()
+    child = context.Process(target=_fork_lock_probe, args=(str(tmp_path), result))
+    child.start()
+    child.join(10)
+    if child.is_alive():                        # pragma: no cover
+        child.terminate()
+        child.join(2)
+        pytest.fail('дочерний процесс завис')
+    try:
+        assert child.exitcode == 0
+        state = result.get(timeout=2)
+        assert state['readonly'] is True
+        assert state['write'] == 'blocked'
+        # Родитель по-прежнему владеет каталогом и пишет штатно.
+        pm.create_project('after-fork', 'after-fork')
+        assert sorted(p.id for p in pm.list_projects()) == ['after-fork', 'base']
+    finally:
+        pm.close_all()
+
+
+def _fork_lock_probe(data_dir, result):
+    pm = ProjectManager(data_dir)
+    state = {'readonly': pm.registry_readonly}
+    try:
+        pm.create_project('child', 'child')
+        state['write'] = 'ok'
+    except RegistryWriteBlocked:
+        state['write'] = 'blocked'
+    except Exception as exc:                    # pragma: no cover
+        state['write'] = type(exc).__name__
+    finally:
+        pm.close_all()
+    result.put(state)
+
+
+def test_lifetime_lock_closes_handle_when_unlock_fails(tmp_path, monkeypatch):
+    """Дескриптор замка закрывается и при падении unlock (close в finally) —
+    иначе каталог данных оставался бы занятым навсегда."""
+    opened = []
+    if os.name == 'nt':
+        import msvcrt
+        original_osfhandle = msvcrt.open_osfhandle
+
+        def capture(raw, flags):
+            fd = original_osfhandle(raw, flags)
+            opened.append(fd)
+            return fd
+
+        monkeypatch.setattr(msvcrt, 'open_osfhandle', capture)
+        original_lock = msvcrt.locking
+
+        def fail_unlock(fd, operation, length):
+            if operation == msvcrt.LK_UNLCK:
+                raise OSError('injected unlock failure')
+            return original_lock(fd, operation, length)
+
+        monkeypatch.setattr(msvcrt, 'locking', fail_unlock)
+    else:
+        import fcntl
+        original_open = Path.open
+
+        def capture(path, *args, **kwargs):
+            handle = original_open(path, *args, **kwargs)
+            if path.name == '.projects.lock':
+                opened.append(handle)
+            return handle
+
+        monkeypatch.setattr(Path, 'open', capture)
+        original_lock = fcntl.flock
+
+        def fail_unlock(fd, operation):
+            if operation & fcntl.LOCK_UN:
+                raise OSError('injected unlock failure')
+            return original_lock(fd, operation)
+
+        monkeypatch.setattr(fcntl, 'flock', fail_unlock)
+
+    pm = ProjectManager(str(tmp_path))
+    pm.close_all()                              # unlock падает — дескриптор всё равно закрыт
+    assert opened
+    if os.name == 'nt':
+        with pytest.raises(OSError):
+            os.fstat(opened[0])
+    else:
+        assert opened[0].closed
+
+
+def test_project_create_does_not_block_async_event_loop(tmp_path, monkeypatch):
+    """С-1: синхронный create_project уходит в пул потоков (run_in_threadpool):
+    пока он ждёт блокировку реестра, event loop продолжает работать."""
+    import asyncio
+
+    from src.web import routes_projects
+
+    pm = ProjectManager(str(tmp_path))
+    monkeypatch.setattr(routes_projects, 'get_pm', lambda: pm)
+    entered, release = threading.Event(), threading.Event()
+
+    def owner():
+        with pm._registry_lock():
+            entered.set()
+            release.wait(0.3)
+
+    owner_thread = threading.Thread(target=owner)
+    owner_thread.start()
+    try:
+        assert entered.wait(2)
+
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            timer_fired = []
+
+            async def timer():
+                await asyncio.sleep(0.02)
+                timer_fired.append(loop.time())
+
+            started = loop.time()
+            await asyncio.gather(
+                routes_projects.project_create(project_id='from-web', name='From web', description=''),
+                timer(),
+            )
+            return loop.time() - started, timer_fired, started
+
+        elapsed, timer_fired, started = asyncio.run(scenario())
+        assert timer_fired and timer_fired[0] - started < 0.15
+        assert elapsed < 1
+        assert [p.id for p in pm.list_projects()] == ['from-web']
+    finally:
+        release.set()
+        owner_thread.join(3)
+        pm.close_all()
