@@ -1300,14 +1300,26 @@ class ProjectManager:
         return self._load_registry()[project_id]
 
     def get_project(self, project_id: str) -> ProjectInfo:
-        """Get project by ID. Raises KeyError if not found."""
+        """Get project by ID. Raises KeyError if not found.
+
+        R9: единственное место, где проект ищется по ID. Сравнение
+        регистронезависимое (casefold) — «fresh» и «FRESH» находят «Fresh»;
+        возвращаемый ProjectInfo.id — всегда каноническое написание реестра,
+        от него строятся все ключи и пути каталогов.
+        """
         registry = self._load_registry()
-        if project_id not in registry:
-            raise KeyError(f"Project '{project_id}' not found")
-        return registry[project_id]
+        if project_id in registry:
+            return registry[project_id]
+        canonical = next((pid for pid in registry
+                          if pid.casefold() == str(project_id).casefold()), None)
+        if canonical is not None:
+            return registry[canonical]
+        raise KeyError(f"Project '{project_id}' not found")
 
     def update_project(self, project_id: str, **kwargs) -> ProjectInfo:
         """Обновить поля проекта, синхронизируя реестр с другими процессами."""
+        # R9: правка реестра — по каноническому ID (get_project).
+        project_id = self._canonical_project_id(project_id)
         # Порядок замков — «реестр → файловый» (R5).
         with self._registry_lock():
             with self._registry_process_lock():
@@ -1652,6 +1664,8 @@ class ProjectManager:
     def add_source(self, project_id: str, source_id: str, label: str,
                    source_type: str = 'main', xml_archive: BinaryIO | None = None,
                    xml_archive_filename: str = '') -> SourceInfo:
+        # R9: резервация, пути каталогов и запись реестра — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         # ID резервации согласуется между менеджерами через тот же замок реестра.
         reservation = (project_id.casefold(), source_id.casefold())
         if reservation in self._source_reservations:
@@ -1736,6 +1750,8 @@ class ProjectManager:
     ) -> SourceInfo:
         # R1: процесс без владения каталогом data/ отклоняется до файловой работы.
         self._ensure_writable()
+        # R9: пути источников и запись реестра — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         with self._no_reindex(project_id):
             # R5: порядок замков «реестр → файловый» без исключений —
             # реестровый замок берётся ДО файлового замка транзакции источника
@@ -1879,6 +1895,8 @@ class ProjectManager:
         удаляется (см. _no_reindex)."""
         # R1: процесс без владения каталогом data/ отклоняется до удаления.
         self._ensure_writable()
+        # R9: пути и запись реестра — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         with self._no_reindex(project_id):
             source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
             if source is None:
@@ -2311,6 +2329,8 @@ class ProjectManager:
         же, что при открытии (Database.file_replaced, один os.stat): если
         файл удалили или заменили снаружи, старые соединения закрываются и
         индекс открывается заново."""
+        # R9: ключ пула, открытие и путь индекса — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         self._ensure_reader_trim_thread()
         generation = self._pool_generation
         while True:
@@ -2411,6 +2431,9 @@ class ProjectManager:
     @contextmanager
     def read_lease(self, project_id: str):
         """Закрепить индекс в пуле на всю пользовательскую операцию."""
+        # R9: пин и открытие — по одному каноническому ID, иначе запись пула
+        # и ключ индекса разошлись бы, и закреплённый индекс могли вытеснить.
+        project_id = self._canonical_project_id(project_id)
         # Сначала резервируем запись пула, чтобы get_db не вытеснил только что
         # открытый объект до начала аренды читателя.
         self._pin_db(project_id)
@@ -2424,6 +2447,8 @@ class ProjectManager:
     @contextmanager
     def project_pin(self, project_id: str):
         """Удерживать Database в пуле, не перенося читатель между потоками."""
+        # R9: пин — по каноническому ID, как и ключ пула в get_db.
+        project_id = self._canonical_project_id(project_id)
         self._pin_db(project_id)
         try:
             self.get_db(project_id)
@@ -2601,7 +2626,8 @@ class ProjectManager:
     def get_glossary(self, project_id: str):
         """Словарь проекта (src/core/glossary.py): data/projects/{id}/glossary.json."""
         from .glossary import FILENAME, Glossary
-        return Glossary(self.projects_dir / project_id / FILENAME)
+        # R9: файл словаря лежит в каталоге канонического ID.
+        return Glossary(self.projects_dir / self._canonical_project_id(project_id) / FILENAME)
 
     # ============================================
     # BASE (отличия от типовой)
@@ -2610,6 +2636,7 @@ class ProjectManager:
     def set_base_project(self, project_id: str, base_id: str) -> ProjectInfo:
         """Задать базу проекта ('' — убрать). База — другой проект реестра.
         Новый релиз, ставший базой (проект обновлён на него), сбрасывается."""
+        project_id = self._canonical_project_id(project_id)
         release_id = self.get_project(project_id).release_project
         return self.set_comparison(project_id, base_id,
                                    '' if release_id == (base_id or '').strip() else release_id)
@@ -2618,6 +2645,7 @@ class ProjectManager:
         """База (типовая того же релиза, что проект) и новый релиз (типовая, на
         которую предстоит обновление) проекта; '' — не задан. Оба — другие
         проекты реестра, новый релиз — не база."""
+        project_id = self._canonical_project_id(project_id)
         base_id, release_id = (base_id or '').strip(), (release_id or '').strip()
         with self._registry_lock():
             project = self.get_project(project_id)
@@ -3946,13 +3974,16 @@ class ProjectManager:
             return lock
 
     def _canonical_project_id(self, project_id: str) -> str:
-        """Вернуть физическое написание ID из реестра до захвата блокировки."""
+        """Вернуть физическое написание ID из реестра до захвата блокировки.
+
+        R9: поиск проекта по ID — только через get_project (casefold);
+        проекта нет — ID возвращается как передан (отказ по нему всё равно
+        будет явным, с перечнем проектов).
+        """
         try:
-            registry = self._load_registry()
+            return self.get_project(project_id).id
         except Exception:
             return project_id
-        return next((stored for stored in registry
-                     if stored.casefold() == str(project_id).casefold()), project_id)
 
     @staticmethod
     def _full_reparse_reason(db: Database, source_id: str, state: dict | None,

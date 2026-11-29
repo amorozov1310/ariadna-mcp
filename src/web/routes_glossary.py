@@ -18,6 +18,7 @@ _KIND_LABEL = {'object': 'объект', 'attribute': 'реквизит', 'proce
 
 
 def _project(project_id: str):
+    """Канонический проект по ID (R9): ключи ядра и ссылки — от project.id."""
     try:
         return get_pm().get_project(project_id)
     except KeyError:
@@ -39,6 +40,8 @@ def target_link(project_id: str, target: str, kind: str) -> str:
 def glossary_page(request: Request, project_id: str, error: str = '', saved: str = '',
                   target: str = ''):
     project = _project(project_id)
+    # R9: ссылки записей словаря — с каноническим ID.
+    project_id = project.id
     entries = get_pm().get_glossary(project_id).entries()
     return templates.TemplateResponse(name="glossary.html", request=request, context={
         "project": project,
@@ -62,7 +65,7 @@ async def glossary_save(
 ):
     """Новая запись или правка существующей (entry_id): термины и
     примечание заменяются, а не дописываются, как у агента."""
-    _project(project_id)
+    project_id = _project(project_id).id
     pm = get_pm()
     # R1/R3/R6: пропавший, нечитаемый или занятый реестр — тот же 409,
     # что у остальных маршрутов записи. Проверки только registry_readonly
@@ -93,7 +96,7 @@ async def glossary_save(
 
 @router.post("/api/projects/{project_id}/glossary/{entry_id}/delete")
 def glossary_delete(project_id: str, entry_id: str):
-    _project(project_id)
+    project_id = _project(project_id).id
     pm = get_pm()
     blocked = pm.registry_write_blocked_reason()
     if blocked:
@@ -107,7 +110,7 @@ def glossary_delete(project_id: str, entry_id: str):
 def glossary_suggest(project_id: str, q: str = ''):
     """Подсказка поля «Объект конфигурации»: объекты, реквизиты и процедуры
     по началу имени — полные имена, как их принимает словарь."""
-    _project(project_id)
+    project_id = _project(project_id).id
     q = q.strip()
     if len(q) < 2:
         return []

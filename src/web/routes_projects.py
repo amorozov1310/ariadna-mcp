@@ -65,6 +65,8 @@ def project_dashboard(request: Request, project_id: str):
         project = pm.get_project(project_id)
     except KeyError:
         raise HTTPException(404, f"Проект «{project_id}» не найден")
+    # R9: дальше — каноническое написание ID (ссылки шаблона и ключи ядра).
+    project_id = project.id
 
     # Этап U0. Два изменения против прежнего варианта:
     #
@@ -158,6 +160,8 @@ def project_settings(request: Request, project_id: str, tab: str = 'data', edit:
     except KeyError:
         raise HTTPException(404, f"Проект «{project_id}» не найден")
 
+    # R9: дальше — каноническое написание ID.
+    project_id = project.id
     return templates.TemplateResponse(name="project_settings.html", request=request, context={
         "project": project,
         # «Опасная зона» — только администратору; участнику по такой ссылке — «Данные».
@@ -273,6 +277,8 @@ async def project_status(project_id: str):
     except KeyError:
         raise HTTPException(404)
 
+    # R9: чтение прогресса и причина ошибки — по каноническому ID.
+    project_id = project.id
     progress = {}
     try:
         with pm.read_lease(project_id) as db:
@@ -354,8 +360,15 @@ async def remove_source(project_id: str, source_id: str, next: str = Form('')):
 @router.delete("/api/projects/{project_id}")
 async def delete_project(project_id: str):
     pm = get_pm()
+    # R9: ответ называет проект канонически, как в реестре. Проекта нет —
+    # остаётся прежний явный отказ: удаление вернёт not_found либо (недопустимый
+    # ID) 400 по валидации, как и до канонизации.
     try:
-        deleted = await run_in_threadpool(pm.delete_project, project_id)
+        canonical_id = pm.get_project(project_id).id
+    except KeyError:
+        canonical_id = project_id
+    try:
+        deleted = await run_in_threadpool(pm.delete_project, canonical_id)
     except (RegistryWriteBlocked, TimeoutError) as e:
         raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except ReindexInProgressError as e:
@@ -367,8 +380,8 @@ async def delete_project(project_id: str):
     except KeyError as e:
         raise HTTPException(404, str(e))
     if not deleted:
-        return JSONResponse({"status": "not_found", "project_id": project_id}, status_code=404)
-    return JSONResponse({"status": "deleted", "project_id": project_id})
+        return JSONResponse({"status": "not_found", "project_id": canonical_id}, status_code=404)
+    return JSONResponse({"status": "deleted", "project_id": canonical_id})
 
 
 @router.delete("/api/projects/")

@@ -7,9 +7,11 @@ R1: единственный писатель на каталог data/ — ме
 записанный снимок. R3: файл реестра не читается — запись отклоняется, файл не
 пересоздаётся, кэш не обнуляется. R5: порядок замков «реестр → файловый».
 R6: один код 409 и один текст отказа на всех маршрутах записи Web UI и MCP.
-R7: сбой записи — кэш откатывается. R10: копия индекса публикуется только при
-совпадении размера с источником. R11: ожидание фоновых отчётных записей
-при удалении и фоновых потоков при закрытии ограничено.
+R7: сбой записи — кэш откатывается. R9: проект находится по ID без учёта
+регистра, в ответах и ссылках — каноническое написание. R10: копия индекса
+публикуется только при совпадении размера с источником. R11: ожидание фоновых
+отчётных записей при удалении и фоновых потоков при закрытии ограничено.
+R12: нет молчаливого успеха — применено и подтверждено или отклонено с кодом.
 """
 
 import json
@@ -755,4 +757,114 @@ def test_project_create_does_not_block_async_event_loop(tmp_path, monkeypatch):
     finally:
         release.set()
         owner_thread.join(3)
+        pm.close_all()
+
+
+# ─────────── R9: проект находится по ID без учёта регистра ──────────────────
+
+def _pm_with_indexed_project(tmp_path, project_id: str = 'Fresh') -> ProjectManager:
+    """Проект с индексированным источником — как его создаёт Web UI."""
+    import io
+    import zipfile
+
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project(project_id, 'Демо-конфигурация')
+    xml = FIXTURES / 'xml_ru'
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as zf:
+        for path in xml.rglob('*'):
+            if path.is_file():
+                zf.write(path, path.relative_to(xml))
+    buf.seek(0)
+    pm.add_source(project_id, 'main', 'Основная', xml_archive=buf,
+                  xml_archive_filename='x.zip')
+    pm.reindex(project_id)
+    return pm
+
+
+def _web_client_for(tmp_path, monkeypatch, pm):
+    from fastapi.testclient import TestClient
+    from src.web import app as app_module
+
+    monkeypatch.setattr(app_module, '_pm', pm)
+    return TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'})
+
+
+def test_web_project_page_finds_id_case_insensitively(tmp_path, monkeypatch):
+    """Страница проекта открывается по любому регистру ID, а ссылки на ней —
+    с каноническим написанием из реестра (R9)."""
+    pm = _pm_with_indexed_project(tmp_path, 'Fresh')
+    client = _web_client_for(tmp_path, monkeypatch, pm)
+    try:
+        for spelling in ('fresh', 'FRESH'):
+            page = client.get(f'/projects/{spelling}')
+            assert page.status_code == 200, (spelling, page.status_code, page.text[:300])
+            assert f'href="/projects/Fresh' in page.text, spelling
+    finally:
+        pm.close_all()
+
+
+def test_web_status_api_finds_id_case_insensitively(tmp_path, monkeypatch):
+    """API-маршрут статуса находит проект по ID в любом регистре (R9)."""
+    pm = _pm_with_indexed_project(tmp_path, 'Fresh')
+    client = _web_client_for(tmp_path, monkeypatch, pm)
+    try:
+        for spelling in ('fresh', 'FRESH'):
+            response = client.get(f'/api/projects/{spelling}/status')
+            assert response.status_code == 200, (spelling, response.status_code, response.text[:300])
+            assert response.json()['status'] == 'ready'
+    finally:
+        pm.close_all()
+
+
+def test_web_delete_response_names_project_canonically(tmp_path, monkeypatch):
+    """Ответ API удаления называет проект канонически, даже если ID в URL —
+    в другом регистре (R9)."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('Fresh', 'Демо-конфигурация')
+    client = _web_client_for(tmp_path, monkeypatch, pm)
+    try:
+        response = client.delete('/api/projects/fresh')
+        assert response.status_code == 200, (response.status_code, response.text)
+        assert response.json() == {'status': 'deleted', 'project_id': 'Fresh'}
+        # Повторное удаление — явный 404, не молчаливый успех.
+        again = client.delete('/api/projects/fresh')
+        assert again.status_code == 404
+        assert again.json() == {'status': 'not_found', 'project_id': 'fresh'}
+    finally:
+        pm.close_all()
+
+
+def test_mcp_get_index_status_case_insensitive_id(tmp_path):
+    """get_index_status находит проект по ID в любом регистре (R9)."""
+    pm = _pm_with_indexed_project(tmp_path, 'Fresh')
+    try:
+        for spelling in ('fresh', 'FRESH'):
+            text = execute_tool(pm, 'get_index_status', {'project_id': spelling})
+            assert text.startswith('Status: ready'), (spelling, text)
+    finally:
+        pm.close_all()
+
+
+def test_mcp_list_sources_case_insensitive_id(tmp_path):
+    """Другой инструмент чтения (list_sources) тоже находит проект (R9)."""
+    pm = _pm_with_indexed_project(tmp_path, 'Fresh')
+    try:
+        text = execute_tool(pm, 'list_sources', {'project_id': 'fReSh'})
+        assert 'Sources (1):' in text and 'main' in text, text
+    finally:
+        pm.close_all()
+
+
+def test_mcp_error_names_project_canonically(tmp_path):
+    """Отказ инструмента называет проект канонически, хотя запрошен ID в
+    другом регистре (R9): в ответах — написание из реестра."""
+    pm = _pm_with_indexed_project(tmp_path, 'Fresh')
+    try:
+        # Источника 'nope' нет — ошибка перечисляет источники и канонический ID.
+        text = execute_tool(pm, 'remove_source',
+                            {'project_id': 'FRESH', 'source_id': 'nope'})
+        assert text.startswith('Error:'), text
+        assert "project 'Fresh'" in text, text
+    finally:
         pm.close_all()
