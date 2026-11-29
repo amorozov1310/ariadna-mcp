@@ -553,3 +553,76 @@ def test_reader_process_does_not_migrate_index(tmp_path):
             writer.close_all()
     finally:
         pm.close_all()
+
+
+def _thread_stack(thread: threading.Thread) -> list[str]:
+    frame = sys._current_frames().get(thread.ident)
+    found = []
+    while frame is not None:
+        found.append(frame.f_code.co_name)
+        frame = frame.f_back
+    return found
+
+
+def _wait_blocked(thread: threading.Thread, names: set[str], seconds: float = 5) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if names.intersection(_thread_stack(thread)):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_get_db_and_remove_source_do_not_deadlock(tmp_path):
+    """R5: get_db и remove_source на одном индексе заканчиваются за 10 с.
+
+    Сценарий приёмки: чужая транзакция держит запись SQLite, открытие индекса
+    блокируется в схеме, удаление источника доходит до connect, затем запись
+    отпускается. На прежней голове потоки оставались в _load_registry и connect.
+    """
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    pm.add_source('p', 's', 'S')
+    path = pm._index_path('p')
+    initial = pm_module.Database(str(path))
+    initial.connect()
+    initial.close()
+    holder = sqlite3.connect(path)
+    holder.execute('BEGIN IMMEDIATE')
+    errors: list[BaseException] = []
+
+    def open_index():
+        try:
+            pm.get_db('p')
+        except BaseException as exc:
+            errors.append(exc)
+
+    def remove():
+        try:
+            pm.remove_source('p', 's')
+        except BaseException as exc:
+            errors.append(exc)
+
+    opening = threading.Thread(target=open_index, name='open-index', daemon=True)
+    removing = threading.Thread(target=remove, name='remove-source', daemon=True)
+    finished = False
+    try:
+        opening.start()
+        assert _wait_blocked(opening, {'init_schema', 'connect', '_open_conn'})
+        removing.start()
+        assert _wait_blocked(removing, {'connect', '_open_conn'})
+        holder.rollback()
+        started = time.monotonic()
+        opening.join(10)
+        remaining = max(0.0, 10 - (time.monotonic() - started))
+        removing.join(remaining)
+        finished = not opening.is_alive() and not removing.is_alive()
+        assert finished
+        assert not errors
+        assert all(source.id != 's' for source in pm.get_project('p').sources)
+    finally:
+        holder.close()
+        # Зависшие потоки держат реестровый замок: close_all встал бы
+        # в ту же очередь. Они демоны и живут только до конца процесса.
+        if finished:
+            pm.close_all()

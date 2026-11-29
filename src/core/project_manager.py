@@ -1851,6 +1851,9 @@ class ProjectManager:
             with self._source_transaction(workspace):
                 if not self._recover_source_delta(project_id, source_id, root, workspace, lock_held=True):
                     raise source_delta.DeltaError("Не удалось восстановить предыдущую операцию с источником")
+            # R5: открытие индекса вне реестрового замка — см. _source_transaction.
+            self._wipe_source_index(project_id, source_id)
+            with self._source_transaction(workspace):
                 self._remove_source(project_id, source_id)
                 cache = self._source_manifest_cache_path(project_id, source_id)
                 result = remove_path_safely(cache, self.projects_dir / project_id, recursive=False)
@@ -1862,15 +1865,13 @@ class ProjectManager:
             except OSError:
                 pass
 
-    def _remove_source(self, project_id: str, source_id: str):
-        project = self.get_project(project_id)
-        source = next((s for s in project.sources if s.id == source_id), None)
-        if source is None:
-            return  # nothing to do
+    def _wipe_source_index(self, project_id: str, source_id: str) -> None:
+        """Стереть строки источника в индексе, не держа реестровый замок.
 
-        # Wipe DB rows for this source first (while DB still references it).
-        # _clear_source_data handles all cascading deletes including the
-        # `sources` row, attributes, modules, procedures, calls, FTS rebuild.
+        connect берёт замок открытия БД (_schema_lock по пути файла). Его
+        нельзя брать под реестровым замком: get_db держит замок открытия и
+        потом читает реестр — обратный порядок замыкал цикл (R5).
+        """
         try:
             if self._index_path(project_id).exists():
                 db = Database(str(self._index_path(project_id)))
@@ -1883,8 +1884,14 @@ class ProjectManager:
                 finally:
                     db.close()
         except Exception:
-            # If DB doesn't exist yet (project never indexed), skip — not fatal
+            # Индекса ещё нет (проект не индексировали) — не ошибка удаления.
             pass
+
+    def _remove_source(self, project_id: str, source_id: str):
+        project = self.get_project(project_id)
+        source = next((s for s in project.sources if s.id == source_id), None)
+        if source is None:
+            return  # nothing to do
 
         # Remove source directory — вне блокировки реестра.
         source_dir = self.projects_dir / project_id / 'sources' / source_id
@@ -1934,13 +1941,21 @@ class ProjectManager:
     def _source_transaction(self, workspace: Path):
         """R5: единая точка входа в файловый замок транзакции источника.
 
-        Помощник сам берёт реестровый замок ДО файлового — порядок
-        «реестр → файловый» соблюдается независимо от вызывающего, обратный
-        порядок давал взаимоблокировку ABBA. Все пути к
-        source_delta.transaction_lock идут через этот помощник; проверка в
-        коде на точке захвата файлового замка: текущий поток обязан держать
-        реестровый замок, иначе AssertionError — обходной путь падает в
-        тестах (test_registry_mutation.py, R5).
+        Порядок замков, один на все пути:
+        1. Реестровый замок, затем файловый замок источника. Обратный
+           порядок запрещён (взаимоблокировка ABBA).
+        2. Реестровый замок не удерживается при открытии БД, и замок
+           открытия БД (_schema_lock пути index.db, его берёт connect)
+           не удерживается в момент захвата реестрового. Иначе get_db,
+           уже держащий замок открытия, ждёт _load_registry, а
+           remove_source, держащий реестр, ждёт connect.
+
+        Помощник сам берёт реестровый замок до файлового. Все пути к
+        source_delta.transaction_lock идут через него; на точке захвата
+        файлового замка текущий поток обязан держать реестровый, иначе
+        AssertionError — обходной путь падает в тестах
+        (test_registry_mutation.py, R5). Открытие индекса
+        (_wipe_source_index, get_db) в этот блок не входит.
         """
         with self._registry_lock():
             # Проверка на точке захвата файлового замка (R5) — по реальному
@@ -2309,30 +2324,33 @@ class ProjectManager:
             try:
                 db = Database(str(self._index_path(project_id)))
                 self._db_instances.add(db)
-                # Первое открытие выполняется под блокировкой всего пути:
-                # конкурирующий статус/читатель не должен менять journal_mode
-                # до завершения схемы и публикации Database в пуле.
+                # Схема — под замком пути, чтобы конкурирующий читатель не
+                # сменил journal_mode до её публикации. Реестр берётся
+                # только после отпускания этого замка (R5, _source_transaction):
+                # под замком открытия _load_registry ждал реестр, который
+                # держал remove_source, уже ждущий connect.
                 with db._schema_lock:
                     db.connect()
                     db.init_schema()
-                    with self._db_pins_changed:
-                        self._db_opening.pop(project_id, None)
-                        if self._closing or project_id not in self._load_registry():
-                            db.retire()
-                            event.set()
-                            self._db_pins_changed.notify_all()
-                            if self._closing:
-                                raise RuntimeError("ProjectManager is closing")
-                            raise ProjectNotFoundError(project_id)
-                        manager_ref = ref(self)
-                        def trim_after_lease(manager_ref=manager_ref):
-                            manager = manager_ref()
-                            if manager is not None:
-                                manager._trim_db_pool()
-                        db._pool_lease_released = trim_after_lease
-                        self._db_pool[project_id] = db
+                with self._db_pins_changed:
+                    self._db_opening.pop(project_id, None)
+                    if self._closing or project_id not in self._load_registry():
+                        db.retire()
                         event.set()
                         self._db_pins_changed.notify_all()
+                        if self._closing:
+                            raise RuntimeError("ProjectManager is closing")
+                        raise ProjectNotFoundError(project_id)
+                    manager_ref = ref(self)
+
+                    def trim_after_lease(manager_ref=manager_ref):
+                        manager = manager_ref()
+                        if manager is not None:
+                            manager._trim_db_pool()
+                    db._pool_lease_released = trim_after_lease
+                    self._db_pool[project_id] = db
+                    event.set()
+                    self._db_pins_changed.notify_all()
             except BaseException as exc:
                 if db is not None and db.stale_schema_removal_failed:
                     self._record_stale_schema_removal_failure(project_id, exc)
@@ -3641,19 +3659,20 @@ class ProjectManager:
         db = db or Database(str(self._index_path(project_id)))
         if owns_db:
             self._db_instances.add(db)
-            # Статус переиндексации и открытие читателем могут прийтись на
-            # первый запуск индекса; не выпускать путь между PRAGMA WAL,
-            # схемой и первой записью состояния.
+            # Открытие — под замком пути и без реестрового замка (R5).
+            # Запись статуса в реестр идёт уже после отпускания замка открытия.
             db._schema_lock.acquire()
             try:
                 db.connect()
                 db.init_schema()
             except BaseException as exc:
+                db._schema_lock.release()
                 if db.stale_schema_removal_failed:
                     self._record_stale_schema_removal_failure(project_id, exc)
-                db._schema_lock.release()
                 db.close()
                 raise
+            else:
+                db._schema_lock.release()
         try:
             previous_status = project.status
             project.status = 'indexing'
@@ -3665,15 +3684,16 @@ class ProjectManager:
                 # indexing (R2).
                 project.status = previous_status
                 raise
-            db.update_state(status='indexing', progress_current=0, progress_total=0,
-                            progress_phase='scanning')
+            db._schema_lock.acquire()
+            try:
+                db.update_state(status='indexing', progress_current=0, progress_total=0,
+                                progress_phase='scanning')
+            finally:
+                db._schema_lock.release()
             return project, db
         finally:
             if owns_db:
-                try:
-                    db.close()
-                finally:
-                    db._schema_lock.release()
+                db.close()
 
     def reindex_async(self, project_id: str, source_id: str | None = None) -> dict:
         """
