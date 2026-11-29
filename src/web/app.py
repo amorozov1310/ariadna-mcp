@@ -17,7 +17,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ..core.db import IndexRemovedError
 from ..core.manifest import project_manifest as build_manifest, project_readiness, readiness
-from ..core.project_manager import ProjectManager, ProjectNotFoundError
+from ..core.project_manager import (ProjectManager, ProjectNotFoundError,
+                                    REGISTRY_WRITE_BLOCKED_TEXT)
 from ..security import LOCAL_BIND_NOTICE, NetworkLicenseMiddleware, web_allowed_hosts
 
 logger = logging.getLogger('ariadna')
@@ -96,6 +97,17 @@ def _registry_readonly_reason() -> str:
     return ''
 
 
+def _registry_quarantine() -> dict:
+    """R4: повреждённый projects.json — баннер на каждой странице: путь
+    карантинной копии и объяснение, что записи отключены. Пустой словарь —
+    реестр в порядке, баннера нет."""
+    try:
+        return get_pm().registry_quarantine_info() or {}
+    except Exception:
+        logger.exception("Не удалось проверить состояние реестра для баннера")
+        return {}
+
+
 def _fmt_int(value) -> str:
     """534157 → '534 157' (U10). Non-numbers pass through untouched."""
     try:
@@ -125,6 +137,8 @@ def _asset_version() -> str:
 templates.env.globals['all_projects'] = _all_projects
 templates.env.globals['asset_v'] = _asset_version()
 templates.env.globals['registry_readonly_reason'] = _registry_readonly_reason
+templates.env.globals['registry_quarantine'] = _registry_quarantine
+templates.env.globals['registry_write_blocked_text'] = REGISTRY_WRITE_BLOCKED_TEXT
 templates.env.filters['num'] = _fmt_int
 
 
