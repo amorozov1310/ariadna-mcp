@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import shutil
+import sqlite3
 import struct
 import time
 import zlib
@@ -16,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.core import platform_check
+from src.core.db import Database
 from src.core.platform_help import compatibility_warning, minimum_compatibility_mode
 from src.core.project_manager import ProjectManager
 from src.mcp_server.tools import execute_tool
@@ -1218,6 +1220,64 @@ def test_platform_check_waits_for_indexing(project):
     pm.get_db('demo').update_state(status='indexing')
     assert 'Дождитесь окончания переиндексации' in execute_tool(pm, 'check_platform_calls', {})
     assert not _report_workers(pm)
+
+
+def test_ready_publication_never_precedes_index_state(project, monkeypatch):
+    """Реестр не отдаёт status='ready' раньше, чем index_state в SQLite
+    записан как ready (issue #109): в момент записи ready в БД реестр ещё
+    показывает indexing, поэтому проверка платформы в тот же момент не
+    может ответить «дождитесь окончания переиндексации»."""
+    pm, _ = project
+    db_path = str(pm._index_path('demo'))
+    original = Database.update_state
+    observed = {}
+
+    def spy(self, **kwargs):
+        if kwargs.get('status') == 'ready' and str(self.db_path) == db_path:
+            observed['registry_status'] = pm.get_project('demo').status
+            try:
+                platform_check.check_index(self.read_conn(), 'demo')
+                observed['refusal'] = ''
+            except platform_check.ReportUnavailable as exc:
+                observed['refusal'] = str(exc)
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(Database, 'update_state', spy)
+    pm.reindex('demo')
+    assert pm.get_project('demo').status == 'ready'
+    # Порядок исправления: ready в SQLite публикуется, пока реестр ещё indexing;
+    # проверка платформы в тот же момент ещё отвечает «дождитесь переиндексации»,
+    # но реестр её не обгоняет.
+    assert observed['registry_status'] == 'indexing', observed
+    assert observed['refusal'].startswith('Дождитесь окончания переиндексации'), observed
+    # После завершения переиндексации check_index проходит.
+    platform_check.check_index(pm.get_db('demo').read_conn(), 'demo')
+
+
+def test_index_state_write_failure_keeps_project_off_ready(project, monkeypatch, caplog):
+    """Сбой записи status='ready' в index_state не публикует ready в реестр:
+    проект переходит в error, причина — в логе, а следующая переиндексация
+    завершается успешно (issue #109)."""
+    pm, _ = project
+    db_path = str(pm._index_path('demo'))
+    original = Database.update_state
+    state = {'fail': True}
+
+    def flaky(self, **kwargs):
+        if state['fail'] and kwargs.get('status') == 'ready' and str(self.db_path) == db_path:
+            state['fail'] = False
+            raise sqlite3.OperationalError('Пробный сбой записи index_state')
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(Database, 'update_state', flaky)
+    with pytest.raises(sqlite3.OperationalError, match='Пробный сбой записи index_state'):
+        pm.reindex('demo')
+    assert pm.get_project('demo').status == 'error'
+    assert 'Пробный сбой записи index_state' in caplog.text
+    # Повторная переиндексация работает: проект снова ready, проверка проходит.
+    pm.reindex('demo')
+    assert pm.get_project('demo').status == 'ready'
+    platform_check.check_index(pm.get_db('demo').read_conn(), 'demo')
 
 
 def test_old_parser_fingerprint_without_parsed_code_does_not_block_report(project):

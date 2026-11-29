@@ -3730,9 +3730,13 @@ class ProjectManager:
             marker_result = db.clear_rebuild_marker()
             if not marker_result:
                 raise OSError(marker_result.reason or 'не удалось удалить маркер перестроения индекса')
-            project.status = 'ready'
+            # Сначала index_state в SQLite: check_index (src/core/platform_check.py)
+            # читает его, и ready в реестре не должен появиться раньше, чем
+            # проверка платформы сможет пройти. Если запись упала — реестр
+            # не публикует ready: прогон заканчивается status='error' (except ниже).
             db.update_state(status='ready', progress_phase='', progress_current=0,
                              progress_total=0, index_duration_sec=total_stats.duration_sec, updated_at=ready_at)
+            project.status = 'ready'
             self._save_project_to_disk(project_id, project)
             self._clear_index_error(project_id)
             try:
@@ -3754,7 +3758,17 @@ class ProjectManager:
             self._set_index_error(project_id, _index_error_text(e))
             project.status = 'error'
             self._save_project_to_disk(project_id, project)
-            db.update_state(status='error', progress_phase='')
+            # Причина прогона — в логе до того, как она будет перехвачена
+            # вызывающим (reindex_async) или потеряется в сбое записи статуса.
+            logger.exception("Проект %s: переиндексация не завершена — записан status='error'",
+                             project_id)
+            try:
+                db.update_state(status='error', progress_phase='')
+            except Exception:
+                # Не маскировать исходную ошибку сбоем записи статуса: ready
+                # не опубликован, следующий прогон перезапишет index_state.
+                logger.exception("Проект %s: не удалось записать status='error' в index_state",
+                                 project_id)
             raise
         finally:
             if db.conn:
