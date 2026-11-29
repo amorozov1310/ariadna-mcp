@@ -258,6 +258,42 @@ def test_reindex_warms_first_report_while_other_projects_evict_pool(tmp_path, mo
         pm.close_all()
 
 
+def test_reindex_ready_implies_report_warmup_finished(project, monkeypatch):
+    """К моменту публикации ready реиндексация уже сняла свои закрепления
+    индекса (project_pin и читателей): прогрев отчёта завершается до ready,
+    и сразу после него _db_pins пуст (issue #109, отдельный дефект)."""
+    pm, _ = project
+    entered = Event()
+    release = Event()
+    original = platform_check.warm_ready_report
+
+    def guarded(engine, index, mode, project_id, *args, **kwargs):
+        if project_id == 'demo' and current_thread().name == 'reindex-demo':
+            entered.set()
+            assert release.wait(timeout=10)
+        return original(engine, index, mode, project_id, *args, **kwargs)
+
+    monkeypatch.setattr(platform_check, 'warm_ready_report', guarded)
+    try:
+        assert pm.reindex_async('demo')['status'] == 'started'
+        assert entered.wait(timeout=15)
+        # Прогрев ещё не закончился — ready не опубликован: публикация ждёт
+        # снятия закреплений, а не наоборот.
+        assert pm.get_project('demo').status != 'ready'
+        release.set()
+        deadline = time.monotonic() + 15
+        while pm.get_project('demo').status != 'ready' and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert pm.get_project('demo').status == 'ready'
+        # В момент, когда реестр отдаёт ready, закреплений базы нет.
+        assert not pm._db_pins
+    finally:
+        release.set()
+        for thread in [t for t in running_threads() if t.name == 'reindex-demo']:
+            thread.join(timeout=20)
+        pm.close_all()
+
+
 def test_help_mode_by_project(project):
     pm, source = project
     pm.create_project('other', 'Другой')

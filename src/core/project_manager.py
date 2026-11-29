@@ -3736,9 +3736,10 @@ class ProjectManager:
             # не публикует ready: прогон заканчивается status='error' (except ниже).
             db.update_state(status='ready', progress_phase='', progress_current=0,
                              progress_total=0, index_duration_sec=total_stats.duration_sec, updated_at=ready_at)
-            project.status = 'ready'
-            self._save_project_to_disk(project_id, project)
-            self._clear_index_error(project_id)
+            # Прогрев отчёта для состояния ready — до публикации ready в реестр:
+            # к моменту, когда клиент видит ready, реиндексация уже сняла все
+            # закрепления индекса (project_pin и читателей), и первый запрос
+            # проверки платформы не застаёт «отчёт готовится» от хвоста прогрева.
             try:
                 version = self.platform_help_version(project_id)
                 index = self.platform_help.get(version) if version else None
@@ -3751,6 +3752,9 @@ class ProjectManager:
                 pass  # Удаление справки запускает свой прогрев после смены версии.
             except Exception:
                 logger.exception('Проект %s: не удалось запустить проверку платформы', project_id)
+            project.status = 'ready'
+            self._save_project_to_disk(project_id, project)
+            self._clear_index_error(project_id)
             succeeded = True
             return total_stats
 
