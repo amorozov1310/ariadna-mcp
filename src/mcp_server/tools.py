@@ -22,10 +22,14 @@ from . import semantic_search
 
 
 def _write_blocked(pm: ProjectManager) -> str | None:
-    """R1/R6: единый текст отказа записи — isError с тем же текстом, что и
-    409 в Web UI. None — этот экземпляр владеет каталогом и может писать."""
-    if pm.registry_readonly:
-        return f'Error: {REGISTRY_WRITE_BLOCKED_TEXT}'
+    """R1/R3/R6: единый текст отказа записи — isError с тем же текстом, что и
+    409 в Web UI. None — этот экземпляр владеет каталогом, реестр читается и
+    структурно цел, запись разрешена. Проверка — одна точка в ядре
+    (ProjectManager.registry_write_blocked_reason): пропавший или битый
+    projects.json отклоняет и запись словаря, которая сам реестр не трогает."""
+    reason = pm.registry_write_blocked_reason()
+    if reason:
+        return f'Error: {reason}'
     return None
 
 
