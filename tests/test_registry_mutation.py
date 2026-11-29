@@ -163,6 +163,21 @@ def test_structurally_invalid_registry_blocks_reindex(pm):
     assert pm.registry_path.read_bytes() == broken
 
 
+@pytest.mark.parametrize('pending', [[{}], {}, None, 'gone', 1])
+def test_invalid_service_field_blocks_write(pm, pending):
+    """R3: битый pending_deletions (и поле не-список) — RegistryWriteBlocked,
+    байты projects.json не меняются."""
+    disk = json.loads(pm.registry_path.read_bytes())
+    disk['pending_deletions'] = pending
+    pm.registry_path.write_text(json.dumps(disk), encoding='utf-8')
+    before = pm.registry_path.read_bytes()
+    with pytest.raises(RegistryWriteBlocked):
+        pm.update_project('p', name='Изменено')
+    after = pm.registry_path.read_bytes()
+    assert after == before
+    assert json.loads(after)['projects']['p']['name'] == 'P'
+
+
 @pytest.mark.parametrize('state', ['structural', 'missing', 'corrupt'])
 def test_glossary_write_refused_when_registry_bad(pm, monkeypatch, state):
     """(в) R3: запись словаря MCP отклоняется, когда реестр структурно бит,

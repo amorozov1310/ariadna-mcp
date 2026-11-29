@@ -880,26 +880,36 @@ class ProjectManager:
 
     def _parse_registry_data(self, data: dict) -> '_RegistrySnapshot':
         """Разбор содержимого реестра — единственный валидатор и для чтения, и
-        для записи (R3). Записи проектов внутри 'projects' собираются в
-        ProjectInfo; структурно битая запись поднимает ValueError/TypeError —
-        запись реестра отклоняется, чтение держит прежний кэш."""
+        для записи (R3). Служебные поля верхнего уровня — projects и
+        pending_deletions; битая структура поднимает ValueError (запись
+        отклоняется до публикации, чтение держит прежний кэш). Записи
+        проектов внутри projects собираются в ProjectInfo."""
+        projects_raw = data.get('projects')
+        if not isinstance(projects_raw, dict):
+            raise ValueError('неверная структура реестра: projects')
+        for pid, pdata in projects_raw.items():
+            if not isinstance(pid, str) or not isinstance(pdata, dict):
+                raise ValueError('неверная структура реестра: запись проекта')
+        if 'pending_deletions' not in data:
+            raw_pending: object = []
+        else:
+            raw_pending = data['pending_deletions']
+        if (not isinstance(raw_pending, list)
+                or any(not isinstance(item, str) for item in raw_pending)):
+            raise ValueError('неверная структура реестра: pending_deletions')
         pending_deletions: set[str] = set()
-        raw_pending = data.get('pending_deletions', [])
-        if isinstance(raw_pending, list):
-            for pending_id in raw_pending:
-                if not isinstance(pending_id, str):
-                    continue
-                try:
-                    _validate_project_id(pending_id, allow_reserved=True,
-                                         allow_legacy_length=True)
-                except ValueError:
-                    continue
-                pending_deletions.add(pending_id)
+        for pending_id in raw_pending:
+            try:
+                _validate_project_id(pending_id, allow_reserved=True,
+                                     allow_legacy_length=True)
+            except ValueError:
+                continue
+            pending_deletions.add(pending_id)
         projects: dict[str, ProjectInfo] = {}
         quarantined: dict[str, ProjectInfo] = {}
         project_ids_by_key: dict[str, str] = {}
         dropped = False
-        for pid, pdata in data.get('projects', {}).items():
+        for pid, pdata in projects_raw.items():
             project, entry_dropped = self._project_from_dict(pdata)
             key = pid.casefold()
             previous = project_ids_by_key.get(key)
@@ -1128,7 +1138,10 @@ class ProjectManager:
                 projects[pid] = project
         self._registry = projects
         self._registry_quarantined = quarantined
-        self._pending_project_deletions = set(data.get('pending_deletions', []))
+        raw_pending = data.get('pending_deletions', [])
+        self._pending_project_deletions = set(raw_pending) if (
+            isinstance(raw_pending, list) and all(isinstance(item, str) for item in raw_pending)
+        ) else set()
         self._registry_sig = sig
 
     def registry_write_blocked_reason(self) -> str | None:
