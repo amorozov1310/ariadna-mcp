@@ -13,6 +13,9 @@ import sys
 import shutil
 import tempfile
 from pathlib import Path
+
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 from fixture_zip import zip_dir
@@ -162,12 +165,12 @@ def test_remove_last_source_leaves_no_searchable_procedures():
         pm.close_all()
 
 
-def test_remove_nonexistent_source_is_noop():
-    """Removing a source that doesn't exist should not crash."""
+def test_remove_nonexistent_source_raises_explicit_error():
+    """R12: удаления нет — явная ошибка, а не молчаливый «успех» без изменения."""
     with tempfile.TemporaryDirectory() as tmpdir:
         pm = _setup(tmpdir)
-        # Should not raise
-        pm.remove_source('test', 'nonexistent')
+        with pytest.raises(KeyError, match='не найден или уже удалён'):
+            pm.remove_source('test', 'nonexistent')
         pm.close_all()
 
 

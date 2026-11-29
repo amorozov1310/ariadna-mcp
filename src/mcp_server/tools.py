@@ -50,16 +50,19 @@ def _resolve_project_id(pm: ProjectManager, args: dict) -> tuple[str | None, str
     exists. If not, defaults to the registry's only project when there is
     exactly one (Этап 6/D12) — otherwise returns an error listing the
     available ids.
+
+    R9: возвращается каноническое написание ID из реестра (get_project) —
+    в ответах и сообщениях проект называется так, как он записан.
     """
     project_id = (args.get('project_id') or '').strip()
 
     if project_id:
         try:
-            pm.get_project(project_id)
+            project = pm.get_project(project_id)
         except KeyError:
             available = ', '.join(p.id for p in pm.list_projects())
             return None, f"Error: project '{project_id}' not found. Available: {available or 'none'}"
-        return project_id, None
+        return project.id, None
 
     projects = pm.list_projects()
     if len(projects) == 1:
@@ -774,8 +777,9 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
                     f"  Calls: {preview['calls']}\n"
                     f"This is irreversible. Repeat with confirm=true to actually delete."
                 )
-            # pm.remove_source молча выходит на неизвестном id (так его зовёт
-            # Web UI) — без проверки здесь инструмент рапортовал бы об удалении.
+            # R12: предпроверка даёт понятный отказ со списком источников;
+            # гонку «проверили → удалили параллельно» закрывает ядро — на
+            # уже удалённом источнике remove_source отвечает явной ошибкой.
             error = _unknown_source_error(pm, project_id, target)
             if error:
                 return error
