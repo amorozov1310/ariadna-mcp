@@ -178,6 +178,20 @@ def test_invalid_service_field_blocks_write(pm, pending):
     assert json.loads(after)['projects']['p']['name'] == 'P'
 
 
+def test_registry_temp_removed_when_encode_fails(pm):
+    """R7: сбой кодирования при записи реестра не оставляет projects.json.*.tmp."""
+    data = json.loads(pm.registry_path.read_bytes())
+    data['projects']['p']['description'] = chr(0xD800)
+    pm.registry_path.write_text(json.dumps(data, ensure_ascii=True), encoding='utf-8')
+    before = pm.registry_path.read_bytes()
+    assert pm.list_projects()[0].id == 'p'
+    with pytest.raises(UnicodeEncodeError):
+        pm.update_project('p', name='Red')
+    leftovers = list(pm.data_dir.glob('projects.json.*.tmp'))
+    assert leftovers == []
+    assert pm.registry_path.read_bytes() == before
+
+
 @pytest.mark.parametrize('state', ['structural', 'missing', 'corrupt'])
 def test_glossary_write_refused_when_registry_bad(pm, monkeypatch, state):
     """(в) R3: запись словаря MCP отклоняется, когда реестр структурно бит,

@@ -946,14 +946,19 @@ class ProjectManager:
         удалось снять сразу после замены."""
         tmp = self.registry_path.with_name(
             f'{self.registry_path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        # На Windows os.replace падает с PermissionError, пока другой поток
-        # держит projects.json открытым на чтение (_load_registry) — это доли
-        # миллисекунды, поэтому несколько коротких повторов.
+        # R7: временный файл удаляется при любом исключении, включая сбой
+        # самого write_text (UnicodeEncodeError оставляет файл нулевой длины).
+        # finally, а не except: то же для BaseException.
+        published = False
         try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+            # На Windows os.replace падает с PermissionError, пока другой поток
+            # держит projects.json открытым на чтение (_load_registry) — это доли
+            # миллисекунды, поэтому несколько коротких повторов.
             for attempt in range(_REPLACE_ATTEMPTS):
                 try:
                     os.replace(tmp, self.registry_path)
+                    published = True
                     try:
                         st = self.registry_path.stat()
                         return st.st_mtime_ns, st.st_size
@@ -963,15 +968,12 @@ class ProjectManager:
                     if attempt == _REPLACE_ATTEMPTS - 1:
                         raise
                     time.sleep(_REPLACE_DELAY_SEC * (attempt + 1))
-        except BaseException:
-            # R7: оборванная публикация не оставляет временный файл — при
-            # PermissionError после повторов и при любом другом сбое
-            # os.replace одинаково.
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                logger.exception("Не удалось удалить временный файл реестра %s", tmp)
-            raise
+        finally:
+            if not published:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    logger.exception("Не удалось удалить временный файл реестра %s", tmp)
 
     @classmethod
     def _project_from_dict(cls, pdata: dict) -> tuple['ProjectInfo', bool]:
