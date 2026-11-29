@@ -870,6 +870,23 @@ def test_mcp_error_names_project_canonically(tmp_path):
         pm.close_all()
 
 
+def test_reindex_accepts_id_in_any_case(tmp_path):
+    """reindex() — консольный путь ariadna-index — принимает ID в любом
+    регистре (R9): переиндексируется канонический проект реестра, статус
+    записывается под каноническим ID, второй каталог в projects/ не
+    появляется."""
+    pm = _pm_with_indexed_project(tmp_path, 'Fresh')
+    try:
+        for spelling in ('fReSh', 'FRESH'):
+            stats = pm.reindex(spelling)
+            assert stats.total_objects > 0, (spelling, stats)
+        registry = pm._load_registry()
+        assert 'Fresh' in registry and registry['Fresh'].status == 'ready'
+        assert sorted(p.name for p in (tmp_path / 'projects').iterdir()) == ['Fresh']
+    finally:
+        pm.close_all()
+
+
 # ─────────── R12: нет молчаливого успеха при повторном удалении ─────────────
 
 def test_mcp_remove_source_second_call_gets_explicit_error(tmp_path, monkeypatch):

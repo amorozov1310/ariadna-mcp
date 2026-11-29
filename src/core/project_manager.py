@@ -3396,6 +3396,11 @@ class ProjectManager:
         # R1: переиндексация пишет статус в реестр и в индекс — без владения
         # каталогом data/ она отклоняется до старта.
         self._ensure_writable()
+        # R9: блокировка, путь индекса и статус в реестре — по каноническому
+        # ID из реестра. ariadna-index передаёт ID как ввёл пользователь:
+        # «fReSh» должен переиндексировать «Fresh», а не падать с ValueError
+        # о конфликте регистра в _index_path.
+        project_id = self._canonical_project_id(project_id)
         async_owned = getattr(self._reindex_local, 'project_id', None) == project_id
         lock = self._reindex_lock(project_id)
         if not async_owned:
