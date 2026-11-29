@@ -449,11 +449,11 @@ class ProjectManager:
         self._source_reservations: set[tuple[str, str]] = self._shared_source_reservations()
         # Завершить атомарное восстановление выгрузок до запуска фоновых потоков.
         startup_projects = self._load_registry()
-        if self.registry_readonly:
+        if not self.registry_readonly:
             # R1: процесс без владения каталогом data/ не меняет его и при
-            # старте: очистка архивов и восстановление журналов — записи.
-            logger.error("%s (каталог %s)", self.registry_readonly_reason, self.data_dir)
-        else:
+            # старте: очистка архивов и восстановление журналов — записи,
+            # поэтому при режиме только чтения их нет. Строку о переходе в
+            # этот режим пишет _acquire_registry_lifetime_lock один раз.
             from .platform_check import select_report_version
             for project in startup_projects.values():
                 if project.platform_version:

@@ -29,6 +29,13 @@ def _write_blocked(pm: ProjectManager) -> str | None:
     return None
 
 
+# Инструменты MCP, которые пишут в реестр или индекс: для них R1/R6
+# проверяется до любого открытия БД (execute_tool), иначе read_lease
+# создавал бы index.db ещё до отказа.
+_MCP_WRITE_TOOLS = frozenset({'reindex', 'remove_source', 'add_glossary_term',
+                              'remove_glossary_term'})
+
+
 # ============================================
 # PROJECT RESOLUTION
 # ============================================
@@ -444,6 +451,13 @@ def execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
     project_id, error = _resolve_project_id(pm, args)
     if error:
         return error
+    # R1/R6: операции записи отклоняются до любого открытия БД — read_lease
+    # ниже открыл бы (и создал) index.db ещё до проверки права записи, и
+    # отклонённый reindex оставлял бы на диске пустой индекс.
+    if tool in _MCP_WRITE_TOOLS and (tool != 'remove_source' or bool(args.get('confirm'))):
+        blocked = _write_blocked(pm)
+        if blocked:
+            return blocked
     with pm.read_lease(project_id):
         return _execute_tool_capped(pm, tool, args, capped, requested)
 

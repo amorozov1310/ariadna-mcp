@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .app import get_pm, templates, project_read_lease
+from ..core.project_manager import RegistryWriteBlocked, REGISTRY_WRITE_BLOCKED_TEXT
 
 router = APIRouter()
 
@@ -234,6 +235,9 @@ async def set_comparison(project_id: str, base_project: str = Form(''), release_
     _project(project_id)
     try:
         get_pm().set_comparison(project_id, base_project, release_project)
+    except RegistryWriteBlocked as e:
+        # R6: единый отказ записи — один код и один текст на всех маршрутах.
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except (ValueError, KeyError) as e:
         raise HTTPException(400, str(e).strip("'\""))
     target = next if next.startswith(f"/projects/{project_id}/") else f"/projects/{project_id}/diff"
@@ -245,6 +249,9 @@ async def set_base(project_id: str, base_project: str = Form('')):
     _project(project_id)
     try:
         get_pm().set_base_project(project_id, base_project)
+    except RegistryWriteBlocked as e:
+        # R6: единый отказ записи — один код и один текст на всех маршрутах.
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except (ValueError, KeyError) as e:
         raise HTTPException(400, str(e).strip("'\""))
     return RedirectResponse(f"/projects/{project_id}/diff", status_code=303)

@@ -125,6 +125,45 @@ def test_second_manager_in_same_process_shares_lock(tmp_path):
         pm2.close_all()
 
 
+def test_mcp_reindex_on_readonly_creates_no_index(tmp_path):
+    """R1/R6: отклонённый reindex процесса-читателя не должен создавать
+    index.db — проверка права записи идёт до любого открытия БД."""
+    pm = _readonly_pm_with_project(tmp_path)
+    index_path = tmp_path / 'projects' / 'p' / 'index.db'
+    assert not index_path.exists()
+    text = execute_tool(pm, 'reindex', {'project_id': 'p'})
+    assert text == f'Error: {REGISTRY_WRITE_BLOCKED_TEXT}'
+    assert not index_path.exists(), 'отклонённый reindex создал index.db'
+    pm.close_all()
+
+
+def test_readonly_startup_logs_single_message(tmp_path, monkeypatch, caplog):
+    """R1: переход в режим только чтения пишется в лог один раз, с причиной."""
+    import logging
+
+    if os.name == 'nt':
+        import msvcrt
+
+        def always_busy(fd, operation, length):
+            raise OSError(13, 'lock conflict')
+
+        monkeypatch.setattr(msvcrt, 'locking', always_busy)
+    else:
+        import fcntl
+
+        def always_busy(fd, operation):
+            raise BlockingIOError('lock conflict')
+
+        monkeypatch.setattr(fcntl, 'flock', always_busy)
+
+    with caplog.at_level(logging.ERROR, logger='ariadna'):
+        pm = ProjectManager(str(tmp_path))
+    lines = [r.getMessage() for r in caplog.records
+             if REGISTRY_WRITE_BLOCKED_TEXT in (r.getMessage() or '')]
+    assert len(lines) == 1, lines
+    pm.close_all()
+
+
 # ────────────────────── R2: кэш равен записанному снимку ────────────────────
 
 def test_save_registry_cache_matches_written_snapshot(tmp_path):
@@ -257,6 +296,8 @@ def test_same_409_text_on_all_write_routes(tmp_path, monkeypatch):
         ('post', '/api/projects/p/sources/main/delete', {}),
         ('post', '/api/projects/p/reindex', {}),
         ('delete', '/api/projects/p', None),
+        ('post', '/api/projects/p/base', {'base_project': ''}),
+        ('post', '/api/projects/p/comparison', {'base_project': ''}),
     ]
     for method, url, data in requests:
         if data is None:
