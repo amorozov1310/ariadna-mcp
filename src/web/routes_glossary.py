@@ -55,7 +55,7 @@ def glossary_page(request: Request, project_id: str, error: str = '', saved: str
 
 
 @router.post("/api/projects/{project_id}/glossary",
-             dependencies=[Depends(project_read_lease)])
+             dependencies=[Depends(registry_writable), Depends(project_read_lease)])
 async def glossary_save(
     project_id: str,
     target: str = Form(...),
