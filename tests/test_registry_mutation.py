@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -489,3 +490,66 @@ def test_close_all_bounds_wait_for_index_opening(pm, monkeypatch, caplog):
         if closer.ident:
             closer.join(5)
         assert not closer.is_alive()
+
+
+# ─────────── R1/R10: индекс переносит только процесс-писатель ───────────────
+
+_READER_MIGRATE = """
+import json, sys
+from pathlib import Path
+from src.core.project_manager import ProjectManager
+data, index = sys.argv[1], sys.argv[2]
+pm = ProjectManager(data, index_dir=index)
+try:
+    migrated = pm.migrate_index_dir()
+    dest = Path(index) / 'p' / 'index.db'
+    print(json.dumps({
+        'readonly': bool(pm.registry_readonly),
+        'migrated': migrated,
+        'dest': dest.is_file(),
+    }))
+finally:
+    pm.close_all()
+"""
+
+
+def test_reader_process_does_not_migrate_index(tmp_path):
+    """R1/R10: два процесса на одном каталоге. Читатель индекс не переносит;
+    после публикации писателем целевой index.db цел и хранит данные."""
+    data = tmp_path / 'data'
+    index = tmp_path / 'index'
+    pm = ProjectManager(str(data))
+    try:
+        pm.create_project('p', 'P')
+        db = pm.get_db('p')
+        db.conn.execute('CREATE TABLE review_marker (i INTEGER)')
+        db.conn.execute('INSERT INTO review_marker VALUES (17)')
+        db.conn.commit()
+        dest = index / 'p' / 'index.db'
+        assert pm._index_path('p').is_file() and not dest.exists()
+        env = os.environ.copy()
+        root = Path(__file__).resolve().parents[1]
+        env['PYTHONPATH'] = str(root)
+        child = subprocess.run(
+            [sys.executable, '-c', _READER_MIGRATE, str(data), str(index)],
+            cwd=str(root), env=env, capture_output=True, text=True,
+            timeout=30, check=True)
+        report = json.loads(child.stdout.strip().splitlines()[-1])
+        assert report['readonly'] is True
+        assert report['migrated'] == []
+        assert report['dest'] is False and not dest.exists()
+        writer = ProjectManager(str(data), index_dir=str(index))
+        try:
+            assert writer.migrate_index_dir() == ['p']
+            with contextlib.closing(sqlite3.connect(dest.as_uri() + '?mode=ro', uri=True)) as check:
+                assert check.execute('SELECT i FROM review_marker').fetchone() == (17,)
+            size = dest.stat().st_size
+            assert size > 0
+            assert writer.migrate_index_dir() == []
+            assert dest.stat().st_size == size
+            with contextlib.closing(sqlite3.connect(dest.as_uri() + '?mode=ro', uri=True)) as check:
+                assert check.execute('SELECT i FROM review_marker').fetchone() == (17,)
+        finally:
+            writer.close_all()
+    finally:
+        pm.close_all()

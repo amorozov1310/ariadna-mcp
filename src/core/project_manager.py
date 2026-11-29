@@ -228,17 +228,32 @@ def _copy_sqlite_integrity(path: Path) -> None:
     """R10: копия файла считается готовой, только если она открывается как
     SQLite и проходит PRAGMA quick_check.
 
-    Сверка размера с основным файлом не годится: при открытом соединении
-    зафиксированные страницы остаются в -wal, и основной файл меньше
-    логического снимка — целая копия была бы отклонена, а копия, усечённая
-    до размера основного файла, — принята и опубликована повреждённой."""
+    Открытие только для чтения и только существующего файла: обычный
+    connect создал бы пустую базу, quick_check принял бы её, и os.replace
+    опубликовал бы пустой индекс поверх уже готового. Сверка размера с
+    основным файлом не годится: при открытом соединении зафиксированные
+    страницы остаются в -wal, и основной файл меньше логического снимка —
+    целая копия была бы отклонена, а копия, усечённая до размера основного
+    файла, — принята и опубликована повреждённой."""
+    if not path.is_file():
+        raise OSError(f'Копия {path} отсутствует')
+    uri = path.resolve().as_uri() + '?mode=ro'
     try:
-        with closing(sqlite3.connect(str(path))) as check:
+        with closing(sqlite3.connect(uri, uri=True)) as check:
             validity = check.execute('PRAGMA quick_check').fetchone()[0]
     except sqlite3.DatabaseError as exc:
         raise OSError(f'Копия {path} не открывается как база SQLite: {exc}') from exc
     if validity != 'ok':
         raise OSError(f'Копия {path} повреждена: {validity}')
+
+
+def _sqlite_file_intact(path: Path) -> bool:
+    """Индекс уже опубликован и проходит ту же проверку, что копия."""
+    try:
+        _copy_sqlite_integrity(path)
+    except OSError:
+        return False
+    return True
 
 
 @dataclass
@@ -2172,38 +2187,58 @@ class ProjectManager:
     def migrate_index_dir(self) -> list[str]:
         """Однократный перенос индексов из data_dir/projects в index_dir.
 
-        Для проекта, у которого нового индекса нет, а старый есть, — копия
-        через backup API во временный файл и os.replace: оборванная копия не
-        должна выглядеть готовым индексом. Старый файл не удаляется. Ошибка
-        одного проекта не прерывает перенос остальных: он просто будет
-        переиндексирован. Вызывать при старте, до любых get_db — тот создал
-        бы пустой индекс на новом месте. Возвращает id перенесённых проектов.
+        Только процесс-писатель (R1). Читатель индекс не копирует: две
+        миграции в один каталог оставляли целевой index.db пустым.
+
+        Публикация — временный файл в том же каталоге, проверка целостности,
+        os.replace. Если целевой индекс уже есть и цел, он не перезаписывается.
+        Старый файл не удаляется. Ошибка одного проекта не прерывает перенос
+        остальных: он просто будет переиндексирован. Вызывать при старте, до
+        любых get_db — тот создал бы пустой индекс на новом месте. Возвращает
+        id перенесённых проектов.
         """
-        if self.index_dir is None:
+        if self.index_dir is None or self.registry_readonly:
             return []
         migrated: list[str] = []
         for project in self.list_projects():
             new = self._index_path(project.id)
             old = self._index_path(project.id, legacy=True)
-            if new.exists() or not old.exists():
+            if not old.exists() or _sqlite_file_intact(new):
                 continue
-            tmp = new.with_name(new.name + '.migrating')
+            # Имя уникально: общий index.db.migrating два процесса затирали
+            # друг другу, и проверка целостности создавала пустой файл.
+            tmp = new.with_name(
+                f'{new.name}.{os.getpid()}.{threading.get_ident()}.migrating')
+            published = False
             try:
                 new.parent.mkdir(parents=True, exist_ok=True)
                 started = time.monotonic()
                 _copy_sqlite(old, tmp)
                 # R10: копия готова, только если открывается как SQLite и
                 # проходит quick_check. Сверка размера с основным файлом не
-                # годится: WAL делает основной файл меньше логического снимка,
-                # и целая копия была бы отклонена, а усечённая — принята.
+                # годится: WAL делает основной файл меньше логического снимка.
                 _copy_sqlite_integrity(tmp)
+                if _sqlite_file_intact(new):
+                    continue
                 self._retire_project_db(project.id)
                 replace_with_retry(tmp, new)
+                published = True
             except Exception:
                 logger.exception("Не удалось перенести индекс проекта %s из %s в %s — "
                                  "проект будет переиндексирован", project.id, old, new)
+                continue
+            else:
+                if published:
+                    logger.info("Индекс проекта %s перенесён в %s: %.1f МБ за %.1f с. "
+                                "Старый файл %s больше не используется — его можно удалить вручную.",
+                                project.id, new, new.stat().st_size / 1024 / 1024,
+                                time.monotonic() - started, old)
+                    migrated.append(project.id)
+            finally:
                 for leftover in (tmp, Path(f'{tmp}-journal'), Path(f'{tmp}-wal'),
                                  Path(f'{tmp}-shm')):
+                    if not leftover.exists():
+                        continue
                     try:
                         result = remove_path_safely(leftover, self.index_dir or self.projects_dir,
                                                     recursive=False)
@@ -2213,12 +2248,6 @@ class ProjectManager:
                         pass
                     except OSError:
                         logger.exception("Не удалось удалить %s", leftover)
-                continue
-            logger.info("Индекс проекта %s перенесён в %s: %.1f МБ за %.1f с. "
-                        "Старый файл %s больше не используется — его можно удалить вручную.",
-                        project.id, new, new.stat().st_size / 1024 / 1024,
-                        time.monotonic() - started, old)
-            migrated.append(project.id)
         return migrated
 
     def get_db(self, project_id: str) -> Database:
