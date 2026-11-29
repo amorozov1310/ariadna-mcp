@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from src.core import fs_safety, platform_check, project_manager as pm_module, source_delta
 from src.core.db import Database
 from src.core.fs_safety import RemovalResult
-from src.core.project_manager import ProjectManager
+from src.core.project_manager import ProjectManager, RegistryWriteBlocked
 from src.web import app as web
 from tests.fixtures.generate_platform_help import context_book
 
@@ -47,7 +47,10 @@ def test_startup_and_delete_pass_other_project_roots_to_report_cleanup(tmp_path,
         pm.close_all()
 
 
-def test_corrupt_registry_fallback_keeps_quarantined_records(tmp_path):
+def test_corrupt_registry_write_refused_and_quarantined_kept(tmp_path):
+    """R3: при повреждённом реестре запись статуса отклоняется, повреждённый
+    файл не перезаписывается из памяти, а карантинированные записи остаются
+    в кэше. Раньше запись публиковала валидный JSON из памяти."""
     pm = ProjectManager(str(tmp_path))
     try:
         project = pm.create_project('Capital', 'Capital')
@@ -59,9 +62,11 @@ def test_corrupt_registry_fallback_keeps_quarantined_records(tmp_path):
         pm._registry = None
         pm.list_projects()
         pm.registry_path.write_text('{bad json', encoding='utf-8')
-        pm._save_project_to_disk('Capital', project)
-        saved = json.loads(pm.registry_path.read_text(encoding='utf-8'))['projects']
-        assert set(saved) == {'Capital', 'capital'}
+        with pytest.raises(RegistryWriteBlocked):
+            pm._save_project_to_disk('Capital', project)
+        assert pm.registry_path.read_text(encoding='utf-8') == '{bad json'
+        assert list(pm._registry) == ['Capital']
+        assert list(pm._registry_quarantined) == ['capital']
     finally:
         pm.close_all()
 

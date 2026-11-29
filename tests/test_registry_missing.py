@@ -5,14 +5,14 @@
 существующий проект ответил «project 'zz_check' not found. Available: none».
 На 9p os.replace не атомарен — читающий видит момент, когда файла нет.
 Раньше _load_registry тогда делал реестр пустым, а
-_save_project_to_disk записывал реестр только с одним проектом.
+_save_project_to_disk записывал реестр только с одним проектом; теперь при
+недоступном реестре запись отклоняется (R3), а чтение держит прежний кэш.
 
 Теперь чтение идёт под той же блокировкой, что и запись (внутри процесса
 файл не пропадает), а временное отсутствие файла, который раньше был
 (другой процесс), пережидается короткими повторами; дальше — прежний кэш.
 """
 
-import json
 import logging
 import os
 import sys
@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import pytest
 
 from src.core import project_manager as pm_module
-from src.core.project_manager import ProjectManager
+from src.core.project_manager import ProjectManager, RegistryWriteBlocked
 
 
 def _ids(pm) -> list[str]:
@@ -66,21 +66,27 @@ def test_list_projects_keeps_cache_while_registry_is_missing(caplog):
 
 
 def test_save_project_to_disk_without_registry_keeps_all_projects(monkeypatch):
+    """R3: реестр пропал — запись статуса отклоняется, файл не пересоздаётся
+    из памяти, остальные проекты в кэше не обнуляются. Раньше запись брала
+    за основу кэш и пересоздавала файл."""
     monkeypatch.setattr(pm_module, '_REGISTRY_MISSING_WAIT_SEC', 0.05)
     with tempfile.TemporaryDirectory() as tmpdir:
         pm = ProjectManager(tmpdir)
         for pid in ('p1', 'p2', 'p3'):
             pm.create_project(pid, pid)
         project = pm.get_project('p1')
-        _hide_registry(tmpdir)
+        hidden = _hide_registry(tmpdir)
         project.status = 'ready'
-        pm._save_project_to_disk('p1', project)
-        disk = json.loads((Path(tmpdir) / 'projects.json').read_text(encoding='utf-8'))
-        assert sorted(disk['projects']) == ['p1', 'p2', 'p3']
-        assert disk['projects']['p1']['status'] == 'ready'
+        with pytest.raises(RegistryWriteBlocked):
+            pm._save_project_to_disk('p1', project)
+        assert not (Path(tmpdir) / 'projects.json').exists()
+        assert hidden.read_bytes()       # исходный файл не изменён
+        assert sorted(p.id for p in pm.list_projects()) == ['p1', 'p2', 'p3']
 
 
 def test_save_project_to_disk_with_corrupt_registry_keeps_all_projects(monkeypatch):
+    """R3: реестр повреждён — запись статуса отклоняется, повреждённый файл
+    не перезаписывается из памяти. Раньше публиковался валидный JSON из кэша."""
     monkeypatch.setattr(pm_module, '_REGISTRY_MISSING_WAIT_SEC', 0.05)
     with tempfile.TemporaryDirectory() as tmpdir:
         pm = ProjectManager(tmpdir)
@@ -88,9 +94,10 @@ def test_save_project_to_disk_with_corrupt_registry_keeps_all_projects(monkeypat
             pm.create_project(pid, pid)
         project = pm.get_project('p2')
         (Path(tmpdir) / 'projects.json').write_text('{"projects": {"p1"', encoding='utf-8')
-        pm._save_project_to_disk('p2', project)
-        disk = json.loads((Path(tmpdir) / 'projects.json').read_text(encoding='utf-8'))
-        assert sorted(disk['projects']) == ['p1', 'p2']
+        with pytest.raises(RegistryWriteBlocked):
+            pm._save_project_to_disk('p2', project)
+        assert (Path(tmpdir) / 'projects.json').read_text(encoding='utf-8') == '{"projects": {"p1"'
+        assert sorted(p.id for p in pm.list_projects()) == ['p1', 'p2']
 
 
 def test_first_run_without_registry_is_empty_and_does_not_wait():

@@ -188,6 +188,62 @@ def test_save_registry_cache_matches_written_snapshot(tmp_path):
     pm.close_all()
 
 
+def test_update_project_keeps_fields_written_by_other_manager(tmp_path):
+    """R2: при совпавших сигнатурах переименование одним менеджером не
+    откатывает description, записанный другим менеджером того же процесса, —
+    на диск попадают только поля этой операции."""
+    pm = ProjectManager(str(tmp_path))
+    other = ProjectManager(str(tmp_path))
+    try:
+        pm.create_project('p', 'P')
+        pm.update_project('p', description='old')
+        ts = pm.registry_path.stat()
+        other.update_project('p', description='new')
+        # Совпавшая сигнатура: кэш pm выглядит свежим, хотя файл менял other.
+        os.utime(pm.registry_path, ns=(ts.st_atime_ns, ts.st_mtime_ns))
+        assert pm._registry_signature() == pm._registry_sig
+        assert json.loads(pm.registry_path.read_bytes())['projects']['p']['description'] == 'new'
+
+        pm.update_project('p', name='P2')
+        saved = json.loads(pm.registry_path.read_bytes())['projects']['p']
+        assert saved['name'] == 'P2'
+        assert saved['description'] == 'new'
+    finally:
+        pm.close_all()
+        other.close_all()
+
+
+def test_update_project_does_not_publish_foreign_status(tmp_path, monkeypatch):
+    """R2: переиндексация выставила status='indexing' в памяти, но её запись
+    упала — параллельное переименование не публикует чужой неподтверждённый
+    статус."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    start, resume = threading.Event(), threading.Event()
+    results = []
+
+    def failed_status_write(*_args):
+        start.set()
+        assert resume.wait(6)
+        raise OSError('injected status publication failure')
+
+    monkeypatch.setattr(pm, '_save_project_to_disk', failed_status_write)
+    thread = threading.Thread(target=lambda: results.append(pm.reindex_async('p')), daemon=True)
+    thread.start()
+    try:
+        assert start.wait(3)
+        before = json.loads(pm.registry_path.read_bytes())['projects']['p']['status']
+        pm.update_project('p', name='P2')
+        after = json.loads(pm.registry_path.read_bytes())['projects']['p']['status']
+    finally:
+        resume.set()
+        thread.join(6)
+    assert not thread.is_alive()
+    assert results and results[0]['status'] == 'error'
+    assert after == before
+    pm.close_all()
+
+
 # ──────────────── R3: файл не читается — запись отклоняется ─────────────────
 
 def test_write_rejected_when_registry_unreadable(tmp_path, caplog):
@@ -209,6 +265,31 @@ def test_write_rejected_when_registry_unreadable(tmp_path, caplog):
         os.replace(hidden, registry)
         pm.close_all()
     assert 'недоступен при записи' in caplog.text
+
+
+@pytest.mark.parametrize('file_state', ['missing', 'invalid'])
+def test_reindex_refuses_when_registry_unreadable(tmp_path, file_state):
+    """R3: переиндексация (запись статуса) при пропавшем или повреждённом
+    известном реестре отклоняется; файл из памяти не публикуется и не
+    пересоздаётся."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    registry = pm.registry_path
+    if file_state == 'missing':
+        registry.rename(registry.with_suffix('.held'))
+    else:
+        registry.write_bytes(b'{broken')
+    try:
+        with pytest.raises(RegistryWriteBlocked):
+            pm.reindex('p')
+        if file_state == 'missing':
+            assert not registry.exists(), 'реестр пересоздан из памяти'
+        else:
+            assert registry.read_bytes() == b'{broken', 'повреждённый реестр перезаписан'
+        # Кэш не обнулён: чтение отдаёт прежний проект.
+        assert [p.id for p in pm.list_projects()] == ['p']
+    finally:
+        pm.close_all()
 
 
 # ──────────────── R5: порядок замков «реестр → файловый» ────────────────────
@@ -348,6 +429,30 @@ def test_update_source_rolls_back_cache_on_save_failure(tmp_path, monkeypatch):
     assert pm.get_project('p').sources[0].label == 'Main'
     saved = json.loads(pm.registry_path.read_text(encoding='utf-8'))
     assert saved['projects']['p']['sources'][0]['label'] == 'Main'
+    pm.close_all()
+
+
+def test_failed_add_source_reverts_cache_and_temp(tmp_path, monkeypatch):
+    """R7: при сбое os.replace во время add_source байты реестра прежние,
+    кэш откатывается к записанному состоянию, временный файл не остаётся."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    registry = pm.registry_path
+    before = registry.read_bytes()
+    real_replace = os.replace
+
+    def fail_publication(src, dst):
+        if Path(dst) == registry:
+            raise OSError('injected publication failure')
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, 'replace', fail_publication)
+        with pytest.raises(OSError, match='injected'):
+            pm.add_source('p', 's', 'Source')
+    assert registry.read_bytes() == before
+    assert [s.id for s in pm.get_project('p').sources] == []
+    assert not list(registry.parent.glob('projects.json.*.tmp'))
     pm.close_all()
 
 

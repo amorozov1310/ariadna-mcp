@@ -885,19 +885,28 @@ class ProjectManager:
         # На Windows os.replace падает с PermissionError, пока другой поток
         # держит projects.json открытым на чтение (_load_registry) — это доли
         # миллисекунды, поэтому несколько коротких повторов.
-        for attempt in range(_REPLACE_ATTEMPTS):
-            try:
-                os.replace(tmp, self.registry_path)
+        try:
+            for attempt in range(_REPLACE_ATTEMPTS):
                 try:
-                    st = self.registry_path.stat()
-                    return st.st_mtime_ns, st.st_size
-                except OSError:
-                    return None
-            except PermissionError:
-                if attempt == _REPLACE_ATTEMPTS - 1:
-                    tmp.unlink(missing_ok=True)
-                    raise
-                time.sleep(_REPLACE_DELAY_SEC * (attempt + 1))
+                    os.replace(tmp, self.registry_path)
+                    try:
+                        st = self.registry_path.stat()
+                        return st.st_mtime_ns, st.st_size
+                    except OSError:
+                        return None
+                except PermissionError:
+                    if attempt == _REPLACE_ATTEMPTS - 1:
+                        raise
+                    time.sleep(_REPLACE_DELAY_SEC * (attempt + 1))
+        except BaseException:
+            # R7: оборванная публикация не оставляет временный файл — при
+            # PermissionError после повторов и при любом другом сбое
+            # os.replace одинаково.
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Не удалось удалить временный файл реестра %s", tmp)
+            raise
 
     @classmethod
     def _project_from_dict(cls, pdata: dict) -> tuple['ProjectInfo', bool]:
@@ -953,12 +962,16 @@ class ProjectManager:
             'platform_version': proj.platform_version,
         }
 
-    def _save_registry(self):
+    def _save_registry(self, fields: set[str] | None = None):
         """Записать реестр проектов (R2): прочитать файл под замком, изменить
         только свои поля, опубликовать атомарно (temp + os.replace) и
         перестроить кэш из записанного снимка. Файл недоступен — запись
         отклоняется, файл не пересоздаётся (R3). Не используется
         переиндексацией — см. _save_project_to_disk, узкая запись.
+
+        fields — поля записи проекта, которыми владеет вызывающая операция:
+        на диск попадают только они (R2). None — полная запись (новый проект,
+        миграция реестра, удаление проекта).
         """
         # Именно текущий кэш, без повторного _load_registry(): вызывающий уже
         # изменил в нём проект, а перечитывание (если файл успел поменять
@@ -967,9 +980,9 @@ class ProjectManager:
         # вызывающий не мог нарушить инвариант.
         with self._registry_lock():
             with self._registry_process_lock():
-                self._save_registry_unlocked()
+                self._save_registry_unlocked(fields)
 
-    def _save_registry_unlocked(self):
+    def _save_registry_unlocked(self, fields: set[str] | None = None):
         if self._registry_error:
             raise ValueError(self._registry_error)
         current = self._registry if self._registry is not None else self._load_registry()
@@ -1013,8 +1026,22 @@ class ProjectManager:
         for pid in set(self._registry_baseline) - set(serialized):
             disk_projects.pop(pid, None)
         for pid, record in serialized.items():
-            if self._registry_baseline.get(pid) != record:
+            baseline = self._registry_baseline.get(pid)
+            if baseline == record:
+                continue
+            disk_entry = disk_projects.get(pid)
+            if baseline is None or disk_entry is None or fields is None:
+                # Новая запись, проект удалён снаружи или полная запись
+                # (создание, миграция) — запись целиком.
                 disk_projects[pid] = record
+                continue
+            # R2: публикуются только поля, которыми владеет операция. Чужие
+            # неподтверждённые правки в памяти (например, status='indexing',
+            # выставленный переиндексацией до сбоя её записи) и поля,
+            # записанные другим менеджером процесса, на диск не попадают.
+            for key in fields:
+                if baseline.get(key) != record.get(key):
+                    disk_entry[key] = record[key]
         pending = set(disk.get('pending_deletions', []))
         pending.difference_update(self._pending_baseline - self._pending_project_deletions)
         pending.update(self._pending_project_deletions - self._pending_baseline)
@@ -1075,37 +1102,34 @@ class ProjectManager:
                 return
 
         # Основа — файл на диске. Если его нет или он не читается (замена
-        # через 9p другим процессом), — кэш этого экземпляра, но не пустой
-        # словарь: иначе реестр записался бы с одним этим проектом.
+        # через 9p другим процессом), а реестр этому экземпляру известен, —
+        # запись отклоняется (R3): файл из кэша не пересоздаётся и не
+        # перезаписывается, иначе реестр потерял бы чужие проекты или
+        # опубликовал неподтверждённое состояние.
         disk = None
         read = self._read_registry_text(wait=self._registry_known())
-        if read is not None:
+        if read is None:
+            if self._registry_known():
+                logger.warning("projects.json недоступен при записи статуса проекта %s — "
+                               "запись отклонена, файл не изменён", project_id)
+                raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT)
+            disk = {'projects': {}, 'pending_deletions': []}
+        else:
             try:
                 disk = json.loads(read[1])
             except (json.JSONDecodeError, TypeError):
                 disk = None
-        if read is not None and (not isinstance(disk, dict) or
-                                 not isinstance(disk.get('projects'), dict)):
-            corrupt = self.registry_path.with_name(
-                f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
-            try:
-                shutil.copy2(self.registry_path, corrupt)
-            except OSError:
-                logger.exception("Не удалось сохранить копию повреждённого projects.json")
-            if self._registry is None:
-                self._registry_error = 'Повреждён projects.json: неверная структура реестра'
-                raise ValueError(self._registry_error)
-            logger.error("Повреждён projects.json; сохраняю запись проекта из действующего кэша")
-            disk = None
-        if not isinstance(disk, dict):
-            if self._registry:
-                logger.warning("projects.json недоступен при записи проекта %s — за основу "
-                               "взят реестр из памяти", project_id)
-            all_projects = dict(self._registry or {})
-            all_projects.update(self._registry_quarantined)
-            disk = {'projects': {pid: self._project_to_dict(p)
-                                 for pid, p in all_projects.items()},
-                    'pending_deletions': sorted(self._pending_project_deletions)}
+            if not isinstance(disk, dict) or not isinstance(disk.get('projects'), dict):
+                corrupt = self.registry_path.with_name(
+                    f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
+                try:
+                    shutil.copy2(self.registry_path, corrupt)
+                except OSError:
+                    logger.exception("Не удалось сохранить копию повреждённого projects.json")
+                if self._registry is None:
+                    self._registry_error = 'Повреждён projects.json: неверная структура реестра'
+                # R3: повреждённый реестр не перезаписывается из памяти — отказ.
+                raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT)
         projects = disk.setdefault('projects', {})
         ours = self._project_to_dict(project)
         entry = projects.get(project_id)
@@ -1203,7 +1227,10 @@ class ProjectManager:
                         previous[key] = getattr(project, key)
                         setattr(project, key, value)
                 try:
-                    self._save_registry()
+                    # R2: на диск — только поля этой операции; чужие
+                    # неподтверждённые правки (status от переиндексации и др.)
+                    # не публикуются.
+                    self._save_registry(fields=set(previous))
                 except Exception:
                     for key, value in previous.items():
                         setattr(project, key, value)
@@ -1584,7 +1611,13 @@ class ProjectManager:
                 project = self.get_project(project_id)
                 check_new(project)
                 project.sources.append(source)
-                self._save_registry()
+                try:
+                    self._save_registry(fields={'sources'})
+                except Exception:
+                    # R7: сбой записи — правка в памяти откатывается, кэш
+                    # остаётся сверенным с диском.
+                    project.sources.remove(source)
+                    raise
             return source
         finally:
             with self._registry_lock():
@@ -1673,7 +1706,7 @@ class ProjectManager:
             for key, value in changes.items():
                 setattr(source, key, value)
             try:
-                self._save_registry()
+                self._save_registry(fields={'sources'})
             except Exception:
                 # R7: сбой записи — правки в памяти откатываются к состоянию
                 # диска, кэш остаётся сверенным с файлом.
@@ -1794,8 +1827,14 @@ class ProjectManager:
         # Remove from registry
         with self._registry_lock():
             project = self.get_project(project_id)
+            previous_sources = project.sources
             project.sources = [s for s in project.sources if s.id != source_id]
-            self._save_registry()
+            try:
+                self._save_registry(fields={'sources'})
+            except Exception:
+                # R7: сбой записи — правка в памяти откатывается.
+                project.sources = previous_sources
+                raise
 
     def source_path(self, project_id: str, rel: str) -> Path:
         """Путь к каталогу источника (xml_path).
@@ -1836,8 +1875,14 @@ class ProjectManager:
                 project = self._load_registry().get(project_id)
                 source = next((s for s in project.sources if s.id == source_id), None) if project else None
                 if source is not None and source.xml_path != data['prior_xml_path']:
+                    previous = source.xml_path
                     source.xml_path = data['prior_xml_path']
-                    self._save_registry()
+                    try:
+                        self._save_registry(fields={'sources'})
+                    except Exception:
+                        # R7: сбой записи — правка в памяти откатывается.
+                        source.xml_path = previous
+                        raise
         return recovered
 
     def _ensure_sources_recoverable(self, project_id: str) -> None:
@@ -1906,7 +1951,12 @@ class ProjectManager:
                 source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
                 if source is not None and not source.xml_path:
                     source.xml_path = f'sources/{source_id}/xml'
-                    self._save_registry()
+                    try:
+                        self._save_registry(fields={'sources'})
+                    except Exception:
+                        # R7: сбой записи — правка в памяти откатывается.
+                        source.xml_path = ''
+                        raise
 
     def source_file_manifest(self, project_id: str, source_id: str) -> dict:
         """Файловый манифест выгрузки; кэш расположен рядом с проектом, вне xml/."""
@@ -1948,7 +1998,12 @@ class ProjectManager:
                         source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
                         if source is not None:
                             source.xml_path = f'sources/{source_id}/xml'
-                            self._save_registry()
+                            try:
+                                self._save_registry(fields={'sources'})
+                            except Exception:
+                                # R7: сбой записи — правка в памяти откатывается.
+                                source.xml_path = ''
+                                raise
                             registered = True
                 try:
                     return source_delta.apply(root, archive, target_manifest, base_version, current,
@@ -1961,7 +2016,7 @@ class ProjectManager:
                                            if s.id == source_id), None)
                             if source is not None and source.xml_path == f'sources/{source_id}/xml':
                                 source.xml_path = ''
-                                self._save_registry()
+                                self._save_registry(fields={'sources'})
                     raise
 
 
@@ -2376,9 +2431,15 @@ class ProjectManager:
             if release_id and release_id == base_id:
                 raise ValueError("Новый релиз и база — разные проекты: база — типовая того же "
                                  "релиза, что и проект, новый релиз — типовая, на которую обновляетесь")
+            previous = (project.base_project, project.release_project)
             project.base_project = base_id
             project.release_project = release_id
-            self._save_registry()
+            try:
+                self._save_registry(fields={'base_project', 'release_project'})
+            except Exception:
+                # R7: сбой записи — правки в памяти откатываются.
+                project.base_project, project.release_project = previous
+                raise
         with self._base_diff_lock:
             for key in [k for k in self._base_diffs if project_id in k[:2]]:
                 del self._base_diffs[key]
@@ -3446,8 +3507,16 @@ class ProjectManager:
                 db.close()
                 raise
         try:
+            previous_status = project.status
             project.status = 'indexing'
-            self._save_project_to_disk(project_id, project)
+            try:
+                self._save_project_to_disk(project_id, project)
+            except Exception:
+                # R7: запись статуса не удалась — правка в памяти откатывается,
+                # чтобы другая операция не опубликовала неподтверждённый
+                # indexing (R2).
+                project.status = previous_status
+                raise
             db.update_state(status='indexing', progress_current=0, progress_total=0,
                             progress_phase='scanning')
             return project, db
@@ -3594,9 +3663,16 @@ class ProjectManager:
                 project = self.get_project(snapshot.id)
                 if project.status != 'indexing':
                     continue
+                previous = project.status
                 project.status = 'ready' if project.index_stats.last_indexed else 'empty'
+                try:
+                    self._save_project_to_disk(project.id, project)
+                except Exception:
+                    # R7: запись статуса не удалась — правка в памяти
+                    # откатывается, кэш остаётся сверенным с диском.
+                    project.status = previous
+                    raise
                 reset[project.id] = project.status
-                self._save_project_to_disk(project.id, project)
         for project_id, status in reset.items():
             if Path(str(self._index_path(project_id)) + '.reindex-required').exists():
                 continue
