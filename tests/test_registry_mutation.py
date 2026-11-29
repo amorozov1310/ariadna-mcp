@@ -192,6 +192,31 @@ def test_registry_temp_removed_when_encode_fails(pm):
     assert pm.registry_path.read_bytes() == before
 
 
+def test_cache_matches_disk_after_refused_stale_schema_status(tmp_path, monkeypatch):
+    """R7: отказ записать статус после пересоздания старой схемы не оставляет
+    в кэше статус, которого нет в последнем снимке на диске."""
+    monkeypatch.setattr(pm_module, '_REGISTRY_MISSING_WAIT_SEC', 0.01)
+    first = ProjectManager(str(tmp_path))
+    first.create_project('p', 'P')
+    db = first.get_db('p')
+    db.conn.execute('DROP TABLE module_text')
+    db.conn.commit()
+    first.close_all()
+    pm = ProjectManager(str(tmp_path))
+    try:
+        assert pm.get_project('p').status == 'empty'
+        held = tmp_path / 'registry.previous'
+        pm.registry_path.rename(held)
+        with pytest.raises(RegistryWriteBlocked):
+            pm.get_db('p')
+        disk = json.loads(held.read_bytes())['projects']['p']['status']
+        assert disk == 'empty'
+        assert pm.get_project('p').status == disk
+        assert not pm.registry_path.exists()
+    finally:
+        pm.close_all()
+
+
 @pytest.mark.parametrize('state', ['structural', 'missing', 'corrupt'])
 def test_glossary_write_refused_when_registry_bad(pm, monkeypatch, state):
     """(в) R3: запись словаря MCP отклоняется, когда реестр структурно бит,

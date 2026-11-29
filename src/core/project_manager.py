@@ -447,6 +447,10 @@ class ProjectManager:
         # отклоняется; первый запуск (файла ещё не было) создаёт его с нуля.
         self._registry_file_known = False
         self._registry_error: str | None = None
+        # Последний успешно прочитанный или записанный снимок. Отказ записи
+        # возвращает кэш к нему, даже если вызывающий уже поправил объект
+        # в памяти, а файл в этот момент не читается (R7).
+        self._published_snapshot: dict | None = None
         # Последняя сводка отличий по паре (проект, с чем, источник): (ключ,
         # BaseDiff) — см. _diff_between. На крупной конфигурации — секунды.
         self._base_diffs: OrderedDict[tuple, tuple] = OrderedDict()
@@ -854,6 +858,7 @@ class ProjectManager:
             self._pending_project_deletions = snapshot.pending_deletions
             self._registry_sig = sig
             self._registry_file_known = True
+            self._remember_published(data)
         else:
             self._registry = {}
             self._pending_project_deletions = set()
@@ -1073,6 +1078,7 @@ class ProjectManager:
                         # пустого словаря не пересоздаётся; кэш не обнуляется.
                         logger.warning("projects.json недоступен при записи — запись отклонена, "
                                        "файл не изменён")
+                        self._restore_published_cache()
                         raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT)
                     disk = {'projects': {}, 'pending_deletions': []}
                     parsed = _RegistrySnapshot({}, {}, set(), False)
@@ -1087,6 +1093,7 @@ class ProjectManager:
                         self._registry_error = f'Повреждён projects.json: {exc}'
                         self._quarantine_corrupt_registry()
                         logger.error("%s", self._registry_error)
+                        self._restore_published_cache()
                         raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT) from exc
                     disk = data
                 # Снимок до правок — последний успешно записанный снимок:
@@ -1105,8 +1112,25 @@ class ProjectManager:
                     raise
                 self._registry_file_known = True
                 self._registry_error = None
+                self._remember_published(disk)
                 self._rebuild_cache_from_data(json.loads(json.dumps(disk)), sig)
                 return True
+
+    def _remember_published(self, data: dict) -> None:
+        """Глубокая копия последнего снимка, который реально лежит на диске."""
+        pending = data.get('pending_deletions', [])
+        if not isinstance(pending, list):
+            pending = []
+        self._published_snapshot = json.loads(json.dumps({
+            'projects': data.get('projects', {}),
+            'pending_deletions': pending,
+        }))
+
+    def _restore_published_cache(self) -> None:
+        """Кэш после отказа — последний записанный снимок, не правка в памяти."""
+        if not self._published_snapshot:
+            return
+        self._rebuild_cache_from_data(self._published_snapshot, self._registry_sig)
 
     def _rebuild_cache_from_data(self, data: dict, sig) -> None:
         """Кэш из снимка реестра (R2/R7): локальный объект сохраняется, только
