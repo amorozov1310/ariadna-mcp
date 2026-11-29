@@ -80,6 +80,11 @@ def _validate_source_id(source_id: str) -> None:
         raise ValueError(f"Недопустимый source_id: '{source_id}'. Допустимы до {PROJECT_ID_MAX_LENGTH} букв, цифр, дефисы и подчёркивания.")
 
 
+def _missing_source_error(project_id: str, source_id: str) -> str:
+    """R12: один текст отказа для источника, которого нет или уже удалили."""
+    return f"Источник '{source_id}' в проекте '{project_id}' не найден или уже удалён"
+
+
 def _resolved_path(path: Path) -> str:
     """Сравнение путей с учётом правил текущей файловой системы."""
     return os.path.normcase(str(path.resolve()))
@@ -1892,7 +1897,13 @@ class ProjectManager:
     def remove_source(self, project_id: str, source_id: str):
         """Remove source from project (registry, files, AND indexed DB rows).
         Во время переиндексации проекта — ReindexInProgressError, ничего не
-        удаляется (см. _no_reindex)."""
+        удаляется (см. _no_reindex).
+
+        R12: источника нет — явный KeyError, молчаливого «успеха» без
+        изменения нет. Окончательная проверка существования и удаление —
+        атомарно, под тем же реестровым замком, что и правка реестра
+        (_remove_source внутри _source_transaction).
+        """
         # R1: процесс без владения каталогом data/ отклоняется до удаления.
         self._ensure_writable()
         # R9: пути и запись реестра — по каноническому ID.
@@ -1900,7 +1911,7 @@ class ProjectManager:
         with self._no_reindex(project_id):
             source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
             if source is None:
-                return
+                raise KeyError(_missing_source_error(project_id, source_id))
             workspace = self._source_delta_workspace(project_id, source_id)
             root = self._source_file_root(project_id, source_id, source)
             # R5: файловый замок — только через единый помощник, держащий
@@ -1945,10 +1956,13 @@ class ProjectManager:
             pass
 
     def _remove_source(self, project_id: str, source_id: str):
+        # R12: проверка существования и удаление — атомарно, под реестровым
+        # замком _source_transaction: источник, удалённый параллельным
+        # вызовом, даёт явный отказ, а не «успех» без изменения.
         project = self.get_project(project_id)
         source = next((s for s in project.sources if s.id == source_id), None)
         if source is None:
-            return  # nothing to do
+            raise KeyError(_missing_source_error(project_id, source_id))
 
         # Remove source directory — вне блокировки реестра.
         source_dir = self.projects_dir / project_id / 'sources' / source_id

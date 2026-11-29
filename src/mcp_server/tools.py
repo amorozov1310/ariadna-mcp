@@ -777,8 +777,9 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
                     f"  Calls: {preview['calls']}\n"
                     f"This is irreversible. Repeat with confirm=true to actually delete."
                 )
-            # pm.remove_source молча выходит на неизвестном id (так его зовёт
-            # Web UI) — без проверки здесь инструмент рапортовал бы об удалении.
+            # R12: предпроверка даёт понятный отказ со списком источников;
+            # гонку «проверили → удалили параллельно» закрывает ядро — на
+            # уже удалённом источнике remove_source отвечает явной ошибкой.
             error = _unknown_source_error(pm, project_id, target)
             if error:
                 return error

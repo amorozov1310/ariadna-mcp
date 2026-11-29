@@ -868,3 +868,72 @@ def test_mcp_error_names_project_canonically(tmp_path):
         assert "project 'Fresh'" in text, text
     finally:
         pm.close_all()
+
+
+# ─────────── R12: нет молчаливого успеха при повторном удалении ─────────────
+
+def test_mcp_remove_source_second_call_gets_explicit_error(tmp_path, monkeypatch):
+    """Два одновременных remove_source(confirm=true) — удаление одно, второй
+    вызов получает явную ошибку «не найден или уже удалён», а не «removed».
+
+    Второй вызов проходит предпроверку, пока источник ещё есть, а в ядро
+    входит только после завершения первого (события, без сна): это в точности
+    гонка, в которой раньше оба вызова рапортовали об удалении."""
+    from src.mcp_server import tools as tools_module
+
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    pm.add_source('p', 'main', 'Main')
+    try:
+        precheck_passed = threading.Event()
+        release_second = threading.Event()
+        gate = {'armed': True}
+        results = {}
+        real_check = tools_module._unknown_source_error
+
+        def gated_check(pm_arg, project_id, source_id):
+            result = real_check(pm_arg, project_id, source_id)
+            if gate['armed']:
+                precheck_passed.set()
+                gate['released'] = release_second.wait(10)
+            return result
+
+        monkeypatch.setattr(tools_module, '_unknown_source_error', gated_check)
+        second = threading.Thread(target=lambda: results.update(
+            {'second': execute_tool(pm, 'remove_source',
+                                    {'project_id': 'p', 'source_id': 'main',
+                                     'confirm': True})}))
+        second.start()
+        assert precheck_passed.wait(10), 'второй вызов не прошёл предпроверку'
+        gate['armed'] = False
+        results['first'] = execute_tool(pm, 'remove_source',
+                                        {'project_id': 'p', 'source_id': 'main',
+                                         'confirm': True})
+        release_second.set()
+        second.join(10)
+        assert not second.is_alive(), 'второй вызов завис'
+        assert gate.get('released'), 'второй вызов не дождался завершения первого'
+        assert 'removed' in results['first'], results
+        assert results['second'].startswith('Error:'), results
+        assert ('уже удалён' in results['second']
+                or 'не найден' in results['second']), results
+        assert 'removed' not in results['second'], results
+    finally:
+        pm.close_all()
+
+
+def test_web_remove_source_second_call_is_explicit_error(tmp_path, monkeypatch):
+    """Повторное удаление источника через Web UI — явный 400, а не молчаливый
+    303 «как будто удалено» (R12)."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    pm.add_source('p', 'main', 'Main')
+    client = _web_client_for(tmp_path, monkeypatch, pm)
+    try:
+        first = client.post('/api/projects/p/sources/main/delete', follow_redirects=False)
+        assert first.status_code == 303, (first.status_code, first.text)
+        second = client.post('/api/projects/p/sources/main/delete', follow_redirects=False)
+        assert second.status_code == 400, (second.status_code, second.text)
+        assert 'не найден или уже удалён' in second.json()['detail'], second.text
+    finally:
+        pm.close_all()
