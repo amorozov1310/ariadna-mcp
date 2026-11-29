@@ -142,6 +142,14 @@ _REPLACE_DELAY_SEC = 0.02
 _REGISTRY_LIFETIME_LOCKS: dict[str, dict] = {}
 _REGISTRY_LIFETIME_LOCKS_GUARD = threading.Lock()
 
+# R4: карантинная копия повреждённого projects.json — одна на процесс и
+# каталог данных: путь запоминается на время жизни процесса и повторно
+# используется, повторные обращения к невалидному файлу новых копий не
+# создают. Обычный словарь под замком, как _REGISTRY_LIFETIME_LOCKS: по
+# одной записи на каталог данных, значения — строки путей.
+_REGISTRY_QUARANTINE_PATHS: dict[str, str] = {}
+_REGISTRY_QUARANTINE_GUARD = threading.Lock()
+
 # R6: единый текст отказа записи на всех маршрутах — HTTP 409 в Web UI,
 # isError в MCP. Сюда же — истечение ожидания замка (R5) и недоступный файл
 # реестра (R3): причина — в логе, наружу — один код и один текст.
@@ -452,6 +460,13 @@ class ProjectManager:
         # отклоняется; первый запуск (файла ещё не было) создаёт его с нуля.
         self._registry_file_known = False
         self._registry_error: str | None = None
+        # R4: повреждённый projects.json скопирован в карантин — путь копии
+        # на время жизни процесса (общий с _REGISTRY_QUARANTINE_PATHS); None —
+        # карантин ещё не создавался или копию сохранить не удалось.
+        self._registry_quarantine_path: Path | None = None
+        # R4: файл реестра повреждён, а валидного состояния в памяти нет —
+        # чтение сообщает об этом явно, пустым реестром не подменяет.
+        self._registry_unreadable: bool = False
         # Последний успешно прочитанный или записанный снимок. Отказ записи
         # возвращает кэш к нему, даже если вызывающий уже поправил объект
         # в памяти, а файл в этот момент не читается (R7).
@@ -636,8 +651,20 @@ class ProjectManager:
         yield
 
     def _ensure_writable(self) -> None:
-        """R1/R6: процесс без владения каталогом data/ не пишет."""
+        """R1/R3/R4/R6/R7: запись отклоняется до любых изменений на диске,
+        если процесс не владеет каталогом data/ или projects.json сейчас не
+        читается как реестр (пропал, занят заменой, повреждён). Тот же
+        валидатор и тот же текст отказа, что у остальных маршрутов
+        (registry_write_blocked_reason) — повреждённый файл при этом
+        карантинируется один раз (R4). Как и в _mutate_registry, отказ
+        возвращает кэш к последнему опубликованному снимку (R7): правки,
+        сделанные в памяти для этой записи (например, status='error' перед
+        сохранением), не «залипают» в кэше."""
         if self.registry_readonly:
+            raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT)
+        if self.registry_write_blocked_reason():
+            with self._registry_lock():
+                self._restore_published_cache()
             raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT)
 
     def _acquire_registry_lifetime_lock(self) -> None:
@@ -851,6 +878,10 @@ class ProjectManager:
                     # Пустой реестр здесь опасен: следующая запись затёрла бы
                     # им настоящий. Отдаём прежний кэш, повторим в следующий раз.
                     return cached
+                # R4: валидного состояния в памяти нет — чтение сообщает об
+                # этом явно (registry_read_blocked_reason), а не выдаёт пустой
+                # реестр за содержимое проектов. Файл на диске не трогается.
+                self._registry_unreadable = True
                 self._registry = {}
                 self._registry_quarantined = {}
                 self._pending_project_deletions = set()
@@ -858,6 +889,7 @@ class ProjectManager:
                 self._registry_file_known = True
                 return self._registry
             self._registry_error = None
+            self._registry_unreadable = False
             self._registry = snapshot.projects
             self._registry_quarantined = snapshot.quarantined
             self._pending_project_deletions = snapshot.pending_deletions
@@ -939,15 +971,38 @@ class ProjectManager:
             dropped = dropped or entry_dropped
         return _RegistrySnapshot(projects, quarantined, pending_deletions, dropped)
 
-    def _quarantine_corrupt_registry(self) -> None:
-        """Копия повреждённого projects.json рядом с оригиналом — один файл
-        на каждый случай повреждения, как при чтении (R4)."""
+    def _quarantine_corrupt_registry(self) -> Path | None:
+        """R4: копия повреждённого projects.json рядом с оригиналом.
+
+        Одна копия на процесс: путь запоминается на время жизни процесса
+        (в экземпляре и в общей на процесс карте _REGISTRY_QUARANTINE_PATHS) и
+        повторно используется — повторные обращения к невалидному файлу новых
+        копий не создают, содержимое копии остаётся байт-в-байт оригиналом в
+        момент первого обнаружения. Метка времени — по текущему времени,
+        безопасная для имён файлов на Windows. Возвращает путь копии или
+        None, если сохранить её не удалось.
+        """
+        remembered = self._registry_quarantine_path
+        if remembered is None:
+            with _REGISTRY_QUARANTINE_GUARD:
+                remembered_text = _REGISTRY_QUARANTINE_PATHS.get(self._registry_lock_key)
+            if remembered_text is not None:
+                remembered = Path(remembered_text)
+                self._registry_quarantine_path = remembered
+        if remembered is not None:
+            return remembered
         corrupt = self.registry_path.with_name(
-            f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
+            f'projects.json.corrupt-{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}')
         try:
             shutil.copy2(self.registry_path, corrupt)
         except OSError:
             logger.exception("Не удалось сохранить копию повреждённого projects.json")
+            return None
+        with _REGISTRY_QUARANTINE_GUARD:
+            _REGISTRY_QUARANTINE_PATHS[self._registry_lock_key] = str(corrupt)
+        self._registry_quarantine_path = corrupt
+        logger.error("Повреждённый projects.json скопирован в карантин: %s", corrupt)
+        return corrupt
 
     def _write_registry_file(self, data: dict):
         """Атомарная запись projects.json: другой процесс, перечитывающий
@@ -1174,15 +1229,18 @@ class ProjectManager:
             isinstance(raw_pending, list) and all(isinstance(item, str) for item in raw_pending)
         ) else set()
         self._registry_sig = sig
+        # Кэш собран из валидных данных — реестр снова читается как реестр.
+        self._registry_unreadable = False
 
     def registry_write_blocked_reason(self) -> str | None:
-        """R1/R3/R6: единая причина отказа записи для всех маршрутов (Web UI
+        """R1/R3/R4/R6: единая причина отказа записи для всех маршрутов (Web UI
         и MCP); None — запись разрешена.
 
         Кроме владения каталогом (R1) проверяет читаемость и структурную
-        целостность projects.json тем же валидатором, что и запись (R3):
-        пропавший или битый реестр отклоняет и запись словаря и другие
-        операции, не трогающие сам файл реестра.
+        целостность projects.json тем же валидатором, что и запись (R3/R4):
+        пропавший, битый или повреждённый реестр отклоняет и запись словаря
+        и другие операции, не трогающие сам файл реестра. Повреждённый файл
+        при первом обращении копируется в карантин (R4).
         """
         if self.registry_readonly:
             return REGISTRY_WRITE_BLOCKED_TEXT
@@ -1190,7 +1248,7 @@ class ProjectManager:
             read = self._read_registry_text(wait=self._registry_known())
             if read is None:
                 if self._registry_file_known:
-                    logger.warning("projects.json недоступен — запись отклонена, файл не изменён")
+                    logger.warning("projects.json недоступен при записи — запись отклонена, файл не изменён")
                     return REGISTRY_WRITE_BLOCKED_TEXT
                 return None   # первого файла ещё не было — создание разрешено
             try:
@@ -1198,9 +1256,36 @@ class ProjectManager:
                 if not isinstance(data, dict) or not isinstance(data.get('projects'), dict):
                     raise ValueError('неверная структура реестра')
                 self._parse_registry_data(data)
-            except (json.JSONDecodeError, TypeError, AttributeError, KeyError, ValueError):
+            except (json.JSONDecodeError, TypeError, AttributeError, KeyError, ValueError) as exc:
+                self._registry_error = f'Повреждён projects.json: {exc}'
+                self._quarantine_corrupt_registry()
+                logger.error("%s", self._registry_error)
                 return REGISTRY_WRITE_BLOCKED_TEXT
         return None
+
+    def registry_read_blocked_reason(self) -> str | None:
+        """R4: явное сообщение, что реестр не читается — файл повреждён, а
+        валидного состояния в памяти нет. None — читать можно: реестр цел
+        или обслуживается последний валидный снимок."""
+        self._load_registry()
+        if not self._registry_unreadable:
+            return None
+        reason = f'реестр не читается — {self._registry_error or "projects.json повреждён"}'
+        if self._registry_quarantine_path is not None:
+            reason += f' (копия файла: {self._registry_quarantine_path})'
+        return reason
+
+    def registry_quarantine_info(self) -> dict | None:
+        """R4: сведения о карантине повреждённого projects.json для баннера
+        Web UI: путь копии и причина. None — реестр читается как реестр,
+        баннера нет."""
+        self._load_registry()
+        if self._registry_error is None:
+            return None
+        info: dict = {'error': self._registry_error}
+        if self._registry_quarantine_path is not None:
+            info['path'] = str(self._registry_quarantine_path)
+        return info
 
     def _save_project_to_disk(self, project_id: str, project: 'ProjectInfo | None' = None):
         """Записать результат переиндексации одного проекта, перечитав файл
@@ -3801,6 +3886,12 @@ class ProjectManager:
         (R1) получает status='error' с единым текстом отказа (R6).
         """
         if self.registry_readonly:
+            return {'status': 'error', 'project_id': project_id,
+                    'error': REGISTRY_WRITE_BLOCKED_TEXT}
+        blocked = self.registry_write_blocked_reason()
+        if blocked:
+            # R4: повреждённый реестр — тот же отказ (R6), до восстановления
+            # журналов источников и до любой записи статуса в реестр и в БД.
             return {'status': 'error', 'project_id': project_id,
                     'error': REGISTRY_WRITE_BLOCKED_TEXT}
         project_id = self._canonical_project_id(project_id)

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Request, UploadFile, File, Form, HTTPExc
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from .app import templates, get_pm, project_read_lease
+from .app import templates, get_pm, project_read_lease, registry_writable
 from ..core.project_manager import (PROJECT_GONE, ProjectFilesNotRemovedError,
                                      ReindexInProgressError, RegistryWriteBlocked,
                                      REGISTRY_WRITE_BLOCKED_TEXT)
@@ -40,7 +40,7 @@ def _back(project_id: str, next_url: str = '') -> str:
     return base
 
 
-@router.post("/api/projects")
+@router.post("/api/projects", dependencies=[Depends(registry_writable)])
 async def project_create(
     project_id: str = Form(''),
     name: str = Form(...),
@@ -172,7 +172,7 @@ def project_settings(request: Request, project_id: str, tab: str = 'data', edit:
     })
 
 
-@router.post("/api/projects/{project_id}/update")
+@router.post("/api/projects/{project_id}/update", dependencies=[Depends(registry_writable)])
 async def update_project_meta(
     request: Request,
     project_id: str,
@@ -200,7 +200,7 @@ async def update_project_meta(
     return RedirectResponse(f"/projects/{project_id}/settings?tab=general", status_code=303)
 
 
-@router.post("/api/projects/{project_id}/sources")
+@router.post("/api/projects/{project_id}/sources", dependencies=[Depends(registry_writable)])
 async def add_source(
     project_id: str,
     source_id: str = Form(...),
@@ -234,7 +234,7 @@ async def add_source(
     return RedirectResponse(_back(project_id, next), status_code=303)
 
 
-@router.post("/api/projects/{project_id}/reindex")
+@router.post("/api/projects/{project_id}/reindex", dependencies=[Depends(registry_writable)])
 async def reindex_project(request: Request, project_id: str, source_id: str | None = Form(None),
                          next: str = Form('')):
     """Kicks off reindexing in the background and returns immediately
@@ -297,7 +297,8 @@ async def project_status(project_id: str):
     })
 
 
-@router.post("/api/projects/{project_id}/sources/{source_id}/update")
+@router.post("/api/projects/{project_id}/sources/{source_id}/update",
+             dependencies=[Depends(registry_writable)])
 async def update_source(
     project_id: str,
     source_id: str,
@@ -340,7 +341,8 @@ async def update_source(
     return RedirectResponse(_back(project_id, next), status_code=303)
 
 
-@router.post("/api/projects/{project_id}/sources/{source_id}/delete")
+@router.post("/api/projects/{project_id}/sources/{source_id}/delete",
+             dependencies=[Depends(registry_writable)])
 async def remove_source(project_id: str, source_id: str, next: str = Form('')):
     """Remove a source from the project (deletes files + indexed DB rows)."""
     pm = get_pm()
@@ -357,7 +359,7 @@ async def remove_source(project_id: str, source_id: str, next: str = Form('')):
     return RedirectResponse(_back(project_id, next), status_code=303)
 
 
-@router.delete("/api/projects/{project_id}")
+@router.delete("/api/projects/{project_id}", dependencies=[Depends(registry_writable)])
 async def delete_project(project_id: str):
     pm = get_pm()
     # R9: ответ называет проект канонически, как в реестре. Проекта нет —
@@ -396,7 +398,7 @@ async def delete_project_without_id_trailing_slash():
     raise HTTPException(400, "Не указан ID проекта для удаления.")
 
 
-@router.post("/api/projects/{project_id}/delete")
+@router.post("/api/projects/{project_id}/delete", dependencies=[Depends(registry_writable)])
 async def delete_project_post(project_id: str):
     pm = get_pm()
     try:

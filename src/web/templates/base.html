@@ -42,6 +42,19 @@
     только на чтение, изменения недоступны. Остановите второй экземпляр и перезапустите этот.
 </div>
 {% endif %}
+{# R4: повреждённый projects.json — баннер на каждой странице (оболочка одна
+   на все страницы): путь карантинной копии и тот же текст отказа записи, что
+   и у MCP (R6). #}
+{% set registry_quarantine_info = registry_quarantine() %}
+{% if registry_quarantine_info %}
+<div class="readonly-banner" role="alert">
+    <b>Реестр повреждён.</b> projects.json не читается как реестр — записи отключены
+    ({{ registry_write_blocked_text }}).
+    {% if registry_quarantine_info.path %}Повреждённый файл скопирован в карантин:
+    {{ registry_quarantine_info.path }}.{% endif %}
+    Исправьте projects.json, чтобы вернуть запись.
+</div>
+{% endif %}
 {#
   Этап U0/U6-U8: одна оболочка на все страницы. Раньше набор пунктов в
   шапке был свой на каждой из шести страниц, активный раздел не

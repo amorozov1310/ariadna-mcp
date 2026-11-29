@@ -20,7 +20,7 @@ from starlette.concurrency import run_in_threadpool
 from ..core.project_manager import (ReindexInProgressError, RegistryWriteBlocked,
                                      REGISTRY_WRITE_BLOCKED_TEXT)
 from ..core.source_delta import DeltaBusy, DeltaConflict, DeltaError, parse_manifest_json
-from .app import get_pm, project_read_lease
+from .app import get_pm, project_read_lease, registry_writable
 
 router = APIRouter()
 
@@ -90,7 +90,8 @@ async def _reindex_source(pm, project_id: str, source_id: str, wait: str,
     return JSONResponse(body)
 
 
-@router.post("/api/projects/{project_id}/sources/{source_id}/refresh")
+@router.post("/api/projects/{project_id}/sources/{source_id}/refresh",
+             dependencies=[Depends(registry_writable)])
 async def refresh_source(
     project_id: str,
     source_id: str,
@@ -144,7 +145,8 @@ async def source_manifest(project_id: str, source_id: str):
         raise HTTPException(409, str(e)) from e
 
 
-@router.post('/api/projects/{project_id}/sources/{source_id}/delta')
+@router.post('/api/projects/{project_id}/sources/{source_id}/delta',
+             dependencies=[Depends(registry_writable)])
 async def refresh_source_delta(request: Request, project_id: str, source_id: str):
     """Принимает ограниченный multipart и передаёт разницу штатному refresh."""
     max_body = int(os.environ.get('ARIADNA_DELTA_MAX_BODY', str(34 * 1024**3)))

@@ -12,11 +12,16 @@ R7: сбой записи — кэш откатывается. R9: проект 
 публикуется только при совпадении размера с источником. R11: ожидание фоновых
 отчётных записей при удалении и фоновых потоков при закрытии ограничено.
 R12: нет молчаливого успеха — применено и подтверждено или отклонено с кодом.
+R4: повреждённый projects.json — одна карантинная копия на процесс, записи
+отклоняются единым текстом R6, состояние сообщается явно (баннер Web UI,
+isError MCP), чтение работает на последнем валидном состоянии или сообщает,
+что реестр не читается.
 """
 
 import json
 import multiprocessing
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -291,6 +296,255 @@ def test_reindex_refuses_when_registry_unreadable(tmp_path, file_state):
             assert registry.read_bytes() == b'{broken', 'повреждённый реестр перезаписан'
         # Кэш не обнулён: чтение отдаёт прежний проект.
         assert [p.id for p in pm.list_projects()] == ['p']
+    finally:
+        pm.close_all()
+
+
+# ─────────────── R4: карантин повреждённого файла реестра ──────────────────
+
+def _quarantined_pm_with_project(tmp_path):
+    """Менеджер с валидным состоянием в памяти и повреждённым файлом
+    реестра: чтение обслуживается кэшем, записи отклоняются (R4)."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'p')
+    pm.add_source('p', 'main', 'Main')
+    pm.registry_path.write_bytes(b'{broken')
+    return pm
+
+
+def _cold_quarantined_pm(tmp_path):
+    """Менеджер, стартовавший при уже повреждённом реестре (холодный
+    перезапуск): валидного снимка в памяти нет, на диске — битый projects.json
+    и чужой каталог проекта с файлом источника. Записи должны отклоняться до
+    разрешения проекта и до любых действий на диске."""
+    (tmp_path / 'projects.json').write_bytes(b'{broken-cold')
+    keep = tmp_path / 'projects' / 'p' / 'sources' / 'main' / 'keep.txt'
+    keep.parent.mkdir(parents=True, exist_ok=True)
+    keep.write_text('keep\n', encoding='utf-8')
+    return ProjectManager(str(tmp_path))
+
+
+def _broken_registry_pm(tmp_path, state: str):
+    """Менеджер с повреждённым projects.json: 'warm' — валидный снимок в
+    памяти, 'cold' — перезапуск при уже битом файле. Возвращает (pm, байты
+    повреждённого реестра)."""
+    if state == 'warm':
+        return _quarantined_pm_with_project(tmp_path), b'{broken'
+    return _cold_quarantined_pm(tmp_path), b'{broken-cold'
+
+
+def _data_tree(root: Path) -> dict:
+    """Снимок каталога данных: путь файла → (mtime, размер). Отказ записи не
+    должен менять ни одного файла и не создавать новых (в частности,
+    пустого index.db)."""
+    return {str(p.relative_to(root)): (p.stat().st_mtime_ns, p.stat().st_size)
+            for p in root.rglob('*') if p.is_file()}
+
+
+def _fire(client, route):
+    method, url, data = route
+    if data is None:
+        return getattr(client, method)(url)
+    return getattr(client, method)(url, data=data)
+
+
+# Маршруты записи Web UI (реестр и данные проекта): (метод, URL, данные).
+_WRITE_ROUTES = [
+    ('post', '/api/projects', {'project_id': 'new', 'name': 'New'}),
+    ('post', '/api/projects/p/update', {'name': 'Другое'}),
+    ('post', '/api/projects/p/sources', {'source_id': 'ext', 'label': 'Ext'}),
+    ('post', '/api/projects/p/sources/main/update', {}),
+    ('post', '/api/projects/p/sources/main/delete', {}),
+    ('post', '/api/projects/p/reindex', {}),
+    ('delete', '/api/projects/p', None),
+    ('post', '/api/projects/p/delete', {}),
+    ('post', '/api/projects/p/base', {'base_project': ''}),
+    ('post', '/api/projects/p/comparison', {'base_project': ''}),
+    ('post', '/api/projects/p/glossary', {'target': 'Справочник.X', 'terms': 'икс'}),
+    ('post', '/api/projects/p/glossary/no-such/delete', {}),
+    ('post', '/api/projects/p/sources/main/refresh', {}),
+    ('post', '/api/projects/p/sources/main/delta', {}),
+    ('post', '/api/projects/p/playground', None),
+]
+
+
+def test_quarantine_copy_created_once_for_repeated_reads(tmp_path):
+    """R4: повреждённый файл копируется в карантин ровно один раз за время
+    жизни процесса. Повторные чтения невалидного файла новых копий не
+    создают — путь копии запоминается и повторно используется; содержимое
+    копии побайтно равно оригиналу в момент первого обнаружения; метка
+    времени безопасна для имён файлов на Windows."""
+    registry = tmp_path / 'projects.json'
+    corrupt = b'{broken json'
+    registry.write_bytes(corrupt)
+    pm = ProjectManager(str(tmp_path))
+    try:
+        assert pm.list_projects() == []
+        first = list(tmp_path.glob('projects.json.corrupt-*'))
+        assert len(first) == 1, first
+        assert first[0].read_bytes() == corrupt
+        assert re.fullmatch(r'projects\.json\.corrupt-\d{8}-\d{6}-\d+', first[0].name), first[0].name
+        # Второе чтение с интервалом больше секунды и изменившейся сигнатурой
+        # файла: перечитывание доходит до ветки карантина, но копию не
+        # пересоздаёт — файл копии тот же, содержимое прежнее.
+        time.sleep(1.1)
+        st = registry.stat()
+        os.utime(registry, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        assert pm.list_projects() == []
+        again = list(tmp_path.glob('projects.json.corrupt-*'))
+        assert again == first, again
+        assert again[0].read_bytes() == corrupt
+        assert registry.read_bytes() == corrupt
+    finally:
+        pm.close_all()
+
+
+@pytest.mark.parametrize('registry_state', ['warm', 'cold'])
+def test_same_409_text_on_all_write_routes_when_registry_corrupt(tmp_path, monkeypatch, registry_state):
+    """R4/R6: пока projects.json повреждён, все маршруты записи Web UI и
+    инструменты MCP отказывают тем же кодом и текстом, что при занятом
+    .projects.lock — и на тёплом реестре (валидный снимок в памяти), и на
+    холодном (перезапуск при уже битом файле, кэш пуст): 409 с текстом R6,
+    а не 404 «проект не найден». Отказ приходит до любых изменений — файл
+    реестра не перезаписывается, файлы проектов не трогаются, каталоги и
+    пустой index.db не создаются, карантинная копия одна."""
+    from fastapi.testclient import TestClient
+    from src.web import app as app_module
+
+    pm, corrupt = _broken_registry_pm(tmp_path, registry_state)
+    monkeypatch.setattr(app_module, '_pm', pm)
+    client = TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'})
+
+    # Карантинная копия создаётся один раз — до снимка каталога, чтобы
+    # последующие отказы не меняли дерево ни на один файл.
+    assert pm.registry_write_blocked_reason() == REGISTRY_WRITE_BLOCKED_TEXT
+    tree = _data_tree(tmp_path)
+
+    for method, url, data in _WRITE_ROUTES:
+        response = _fire(client, (method, url, data))
+        assert response.status_code == 409, f'{method} {url} -> {response.status_code}: {response.text[:200]}'
+        assert response.json()['detail'] == REGISTRY_WRITE_BLOCKED_TEXT, f'{method} {url}'
+
+    # Тот же текст — в MCP (isError), включая reindex и словарь.
+    for tool, args in [
+        ('remove_source', {'project_id': 'p', 'source_id': 'main', 'confirm': True}),
+        ('reindex', {'project_id': 'p'}),
+        ('add_glossary_term', {'project_id': 'p', 'target': 'Справочник.X', 'terms': 'икс'}),
+    ]:
+        text = execute_tool(pm, tool, args)
+        assert text == f'Error: {REGISTRY_WRITE_BLOCKED_TEXT}', (tool, text)
+
+    # Отказ был до любых изменений на диске: реестр не перезаписан, источник
+    # не удалён, каталоги новых проекта и источника не созданы, пустой
+    # index.db не появился, карантинная копия — одна.
+    assert pm.registry_path.read_bytes() == corrupt
+    assert (tmp_path / 'projects' / 'p' / 'sources' / 'main').is_dir()
+    assert not (tmp_path / 'projects' / 'p' / 'sources' / 'ext').exists()
+    assert not (tmp_path / 'projects' / 'new').exists()
+    assert not (tmp_path / 'projects' / 'p' / 'index.db').exists()
+    assert len(list(tmp_path.glob('projects.json.corrupt-*'))) == 1
+    assert _data_tree(tmp_path) == tree
+    pm.close_all()
+
+
+@pytest.mark.parametrize('registry_state', ['warm', 'cold'])
+def test_refused_writes_leave_no_files_when_registry_corrupt(tmp_path, monkeypatch, registry_state):
+    """R4/R6: отказ маршрутов записи при повреждённом реестре приходит до
+    любых действий на диске — после каждого отказа снимок каталога данных
+    (все файлы с mtime и размером) не отличается от снимка до запроса.
+    В частности, отклонённый POST словаря при тёплом реестре не открывает
+    БД и не создаёт пустой projects/p/index.db, а 404-маршруты холодного
+    реестра не создают каталогов."""
+    from fastapi.testclient import TestClient
+    from src.web import app as app_module
+
+    pm, _corrupt = _broken_registry_pm(tmp_path, registry_state)
+    monkeypatch.setattr(app_module, '_pm', pm)
+    client = TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'})
+
+    # Карантинная копия — один раз, до снимка: отказы её не пересоздают.
+    assert pm.registry_write_blocked_reason() == REGISTRY_WRITE_BLOCKED_TEXT
+    for method, url, data in _WRITE_ROUTES:
+        before = _data_tree(tmp_path)
+        response = _fire(client, (method, url, data))
+        assert response.status_code == 409, f'{method} {url} -> {response.status_code}: {response.text[:200]}'
+        assert response.json()['detail'] == REGISTRY_WRITE_BLOCKED_TEXT, f'{method} {url}'
+        assert _data_tree(tmp_path) == before, f'{method} {url} изменил каталог данных'
+    assert not (tmp_path / 'projects' / 'p' / 'index.db').exists()
+    assert len(list(tmp_path.glob('projects.json.corrupt-*'))) == 1
+    pm.close_all()
+
+
+def test_quarantine_banner_shows_copy_path_and_blocked_text(tmp_path, monkeypatch):
+    """R4: Web UI на всех страницах показывает баннер карантина — путь копии
+    повреждённого файла и объяснение, что записи отключены; текст баннера
+    совпадает с отказом MCP-инструментов записи."""
+    from fastapi.testclient import TestClient
+    from src.web import app as app_module
+
+    pm = _quarantined_pm_with_project(tmp_path)
+    monkeypatch.setattr(app_module, '_pm', pm)
+    client = TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'})
+    pages = [client.get(url) for url in ('/', '/projects/p')]
+    copies = list(tmp_path.glob('projects.json.corrupt-*'))
+    assert len(copies) == 1, copies
+    for response in pages:
+        assert response.status_code == 200, (response.status_code, response.text[:300])
+        assert 'Реестр повреждён' in response.text
+        assert REGISTRY_WRITE_BLOCKED_TEXT in response.text
+        assert str(copies[0]) in response.text
+    # MCP-инструменты записи отвечают отказом с тем же текстом, что в баннере.
+    text = execute_tool(pm, 'add_glossary_term',
+                        {'project_id': 'p', 'target': 'Справочник.X', 'terms': 'икс'})
+    assert text == f'Error: {REGISTRY_WRITE_BLOCKED_TEXT}', text
+    pm.close_all()
+
+
+def test_reads_serve_last_valid_state_when_registry_corrupt(tmp_path):
+    """R4: если в памяти есть последнее валидное состояние, чтение
+    (list_projects, поиск, статусы) работает на нём, файл не перезаписывается,
+    а карантинная копия создаётся один раз."""
+    pm = _pm_with_indexed_project(tmp_path, 'Fresh')
+    registry = pm.registry_path
+    registry.write_bytes(b'{broken')
+    try:
+        assert [p.id for p in pm.list_projects()] == ['Fresh']
+        text = execute_tool(pm, 'list_projects', {})
+        assert 'Projects (1):' in text and 'Fresh' in text, text
+        text = execute_tool(pm, 'get_index_status', {'project_id': 'fresh'})
+        assert text.startswith('Status: ready'), text
+        text = execute_tool(pm, 'search_metadata', {'project_id': 'Fresh', 'query': 'Склады'})
+        assert not text.startswith('Error:'), text
+        assert 'Справочник.Склады' in text, text
+        assert registry.read_bytes() == b'{broken'
+        # Повторное перечитывание повреждённого файла копию не пересоздаёт.
+        st = registry.stat()
+        os.utime(registry, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        assert [p.id for p in pm.list_projects()] == ['Fresh']
+        assert len(list(tmp_path.glob('projects.json.corrupt-*'))) == 1
+    finally:
+        pm.close_all()
+
+
+def test_reads_report_unreadable_registry_without_valid_state(tmp_path):
+    """R4: валидного состояния в памяти нет — чтение явно сообщает, что
+    реестр не читается, и не подменяет файл пустым или пустым реестром."""
+    registry = tmp_path / 'projects.json'
+    corrupt = b'{broken json'
+    registry.write_bytes(corrupt)
+    pm = ProjectManager(str(tmp_path))
+    try:
+        text = execute_tool(pm, 'list_projects', {})
+        assert text.startswith('Error:'), text
+        assert 'реестр не читается' in text, text
+        text = execute_tool(pm, 'get_index_status', {'project_id': 'x'})
+        assert text.startswith('Error:') and 'реестр не читается' in text, text
+        # Файл на диске не подменён, временных файлов и каталогов проектов нет.
+        assert registry.read_bytes() == corrupt
+        assert not list(tmp_path.glob('projects.json.*.tmp'))
+        assert not (tmp_path / 'projects' / 'x').exists()
+        # Карантинная копия — одна, чтение её не пересоздаёт.
+        assert len(list(tmp_path.glob('projects.json.corrupt-*'))) == 1
     finally:
         pm.close_all()
 

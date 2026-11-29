@@ -27,7 +27,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..core.project_manager import PROJECT_GONE
 from ..mcp_server.tools import execute_tool, is_error_text
-from .app import templates, get_pm, project_read_lease
+from .app import templates, get_pm, project_read_lease, registry_writable
 
 logger = logging.getLogger('ariadna')
 
@@ -197,7 +197,7 @@ async def playground_page(request: Request, project_id: str):
     })
 
 
-@router.post("/api/projects/{project_id}/playground")
+@router.post("/api/projects/{project_id}/playground", dependencies=[Depends(registry_writable)])
 async def playground_execute(request: Request, project_id: str):
     pm = get_pm()
     try:

@@ -60,10 +60,18 @@ def _resolve_project_id(pm: ProjectManager, args: dict) -> tuple[str | None, str
         try:
             project = pm.get_project(project_id)
         except KeyError:
+            # R4: повреждённый реестр без валидного состояния — явное
+            # сообщение о нечитаемом реестре, а не «project not found».
+            blocked = pm.registry_read_blocked_reason()
+            if blocked:
+                return None, f'Error: {blocked}'
             available = ', '.join(p.id for p in pm.list_projects())
             return None, f"Error: project '{project_id}' not found. Available: {available or 'none'}"
         return project.id, None
 
+    blocked = pm.registry_read_blocked_reason()
+    if blocked:
+        return None, f'Error: {blocked}'
     projects = pm.list_projects()
     if len(projects) == 1:
         return projects[0].id, None
@@ -455,16 +463,19 @@ def execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
     # иначе вытеснение между запросами закрывает читателя посреди операции.
     if tool in ('list_projects', 'platform_help'):
         return _execute_tool_capped(pm, tool, args, capped, requested)
-    project_id, error = _resolve_project_id(pm, args)
-    if error:
-        return error
-    # R1/R6: операции записи отклоняются до любого открытия БД — read_lease
-    # ниже открыл бы (и создал) index.db ещё до проверки права записи, и
-    # отклонённый reindex оставлял бы на диске пустой индекс.
+    # R1/R3/R4/R6: операции записи отклоняются до проверки проекта и до
+    # любого открытия БД — read_lease ниже открыл бы (и создал) index.db
+    # ещё до проверки права записи, и отклонённый reindex оставлял бы на
+    # диске пустой индекс. Проверка идёт до разрешения проекта: при
+    # повреждённом реестре без валидного состояния отказ записи — тот же
+    # единый текст, а не «project not found».
     if tool in _MCP_WRITE_TOOLS and (tool != 'remove_source' or bool(args.get('confirm'))):
         blocked = _write_blocked(pm)
         if blocked:
             return blocked
+    project_id, error = _resolve_project_id(pm, args)
+    if error:
+        return error
     with pm.read_lease(project_id):
         return _execute_tool_capped(pm, tool, args, capped, requested)
 
@@ -571,6 +582,11 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
     if tool == 'platform_help':
         return _platform_help(pm, args)
     if tool == 'list_projects':
+        # R4: повреждённый реестр без валидного состояния — явная ошибка,
+        # а не «нет проектов».
+        blocked = pm.registry_read_blocked_reason()
+        if blocked:
+            return f'Error: {blocked}'
         projects = pm.list_projects()
         if not projects:
             return "No projects found. Create one via Web UI at :19878"

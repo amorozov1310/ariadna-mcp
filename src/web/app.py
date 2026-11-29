@@ -8,7 +8,7 @@ import os
 import traceback
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -17,7 +17,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ..core.db import IndexRemovedError
 from ..core.manifest import project_manifest as build_manifest, project_readiness, readiness
-from ..core.project_manager import ProjectManager, ProjectNotFoundError
+from ..core.project_manager import (ProjectManager, ProjectNotFoundError,
+                                    REGISTRY_WRITE_BLOCKED_TEXT)
 from ..security import LOCAL_BIND_NOTICE, NetworkLicenseMiddleware, web_allowed_hosts
 
 logger = logging.getLogger('ariadna')
@@ -71,6 +72,21 @@ def project_read_lease(project_id: str):
         yield
 
 
+def registry_writable() -> None:
+    """R6: единый отказ записи (409, REGISTRY_WRITE_BLOCKED_TEXT) — первой
+    зависимостью всех маршрутов записи Web UI, до разрешения проекта, до
+    открытия БД и до создания каталогов и файлов.
+
+    Холодный повреждённый реестр (перезапуск при уже битом projects.json,
+    валидного снимка в памяти нет) отвечает тем же кодом и текстом, что
+    тёплый и что MCP-инструменты записи, — а не 404 «проект не найден».
+    Идущая следом project_read_lease при этом не открывает index.db
+    отклонённого запроса (иначе оставался бы пустой файл индекса)."""
+    blocked = get_pm().registry_write_blocked_reason()
+    if blocked:
+        raise HTTPException(409, blocked)
+
+
 # ============================================
 # Template globals (Этап U0)
 # ============================================
@@ -94,6 +110,17 @@ def _registry_readonly_reason() -> str:
     if getattr(pm, 'registry_readonly', False):
         return getattr(pm, 'registry_readonly_reason', '') or 'запись недоступна'
     return ''
+
+
+def _registry_quarantine() -> dict:
+    """R4: повреждённый projects.json — баннер на каждой странице: путь
+    карантинной копии и объяснение, что записи отключены. Пустой словарь —
+    реестр в порядке, баннера нет."""
+    try:
+        return get_pm().registry_quarantine_info() or {}
+    except Exception:
+        logger.exception("Не удалось проверить состояние реестра для баннера")
+        return {}
 
 
 def _fmt_int(value) -> str:
@@ -125,6 +152,8 @@ def _asset_version() -> str:
 templates.env.globals['all_projects'] = _all_projects
 templates.env.globals['asset_v'] = _asset_version()
 templates.env.globals['registry_readonly_reason'] = _registry_readonly_reason
+templates.env.globals['registry_quarantine'] = _registry_quarantine
+templates.env.globals['registry_write_blocked_text'] = REGISTRY_WRITE_BLOCKED_TEXT
 templates.env.filters['num'] = _fmt_int
 
 
