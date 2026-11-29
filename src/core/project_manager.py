@@ -878,6 +878,10 @@ class ProjectManager:
                     # Пустой реестр здесь опасен: следующая запись затёрла бы
                     # им настоящий. Отдаём прежний кэш, повторим в следующий раз.
                     return cached
+                # R4: валидного состояния в памяти нет — чтение сообщает об
+                # этом явно (registry_read_blocked_reason), а не выдаёт пустой
+                # реестр за содержимое проектов. Файл на диске не трогается.
+                self._registry_unreadable = True
                 self._registry = {}
                 self._registry_quarantined = {}
                 self._pending_project_deletions = set()
@@ -885,6 +889,7 @@ class ProjectManager:
                 self._registry_file_known = True
                 return self._registry
             self._registry_error = None
+            self._registry_unreadable = False
             self._registry = snapshot.projects
             self._registry_quarantined = snapshot.quarantined
             self._pending_project_deletions = snapshot.pending_deletions
@@ -1224,15 +1229,18 @@ class ProjectManager:
             isinstance(raw_pending, list) and all(isinstance(item, str) for item in raw_pending)
         ) else set()
         self._registry_sig = sig
+        # Кэш собран из валидных данных — реестр снова читается как реестр.
+        self._registry_unreadable = False
 
     def registry_write_blocked_reason(self) -> str | None:
-        """R1/R3/R6: единая причина отказа записи для всех маршрутов (Web UI
+        """R1/R3/R4/R6: единая причина отказа записи для всех маршрутов (Web UI
         и MCP); None — запись разрешена.
 
         Кроме владения каталогом (R1) проверяет читаемость и структурную
-        целостность projects.json тем же валидатором, что и запись (R3):
-        пропавший или битый реестр отклоняет и запись словаря и другие
-        операции, не трогающие сам файл реестра.
+        целостность projects.json тем же валидатором, что и запись (R3/R4):
+        пропавший, битый или повреждённый реестр отклоняет и запись словаря
+        и другие операции, не трогающие сам файл реестра. Повреждённый файл
+        при первом обращении копируется в карантин (R4).
         """
         if self.registry_readonly:
             return REGISTRY_WRITE_BLOCKED_TEXT
