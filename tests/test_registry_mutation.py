@@ -27,7 +27,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.core import project_manager as pm_module, source_delta
-from src.core.project_manager import ProjectManager, RegistryWriteBlocked
+from src.core.project_manager import (ProjectManager, RegistryWriteBlocked,
+                                     REGISTRY_WRITE_BLOCKED_TEXT)
 from src.mcp_server.tools import execute_tool, is_error_text
 
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -192,6 +193,38 @@ def test_glossary_write_refused_when_registry_bad(pm, monkeypatch, state):
     glossary = pm.get_glossary('p')
     terms = [item.terms for item in glossary.entries()]
     assert is_error_text(result) and not terms
+
+
+@pytest.mark.parametrize('state', ['missing', 'corrupt'])
+def test_glossary_http_save_refused_when_registry_unreadable(pm, monkeypatch, state):
+    """R3/R6: сохранение термина через Web UI при пропавшем или нечитаемом
+    реестре — тот же 409, термин не записан."""
+    from fastapi.testclient import TestClient
+    from src.web import app as app_module
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w') as out:
+        for file in FIXTURES.joinpath('xml_ru').rglob('*'):
+            if file.is_file():
+                out.write(file, file.relative_to(FIXTURES / 'xml_ru'))
+    stream.seek(0)
+    pm.add_source('p', 's', 'S', xml_archive=stream, xml_archive_filename='s.zip')
+    pm.reindex('p')
+    monkeypatch.setattr(pm_module, '_REGISTRY_MISSING_WAIT_SEC', 0.01)
+    reg = pm.registry_path
+    if state == 'missing':
+        reg.rename(reg.with_suffix('.held'))
+    else:
+        reg.write_bytes(b'{broken')
+    monkeypatch.setattr(app_module, '_pm', pm)
+    client = TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'},
+                        follow_redirects=False)
+    response = client.post('/api/projects/p/glossary',
+                           data={'target': 'Справочник.Склады', 'terms': 'пример'})
+    terms = [item.terms for item in pm.get_glossary('p').entries()]
+    assert response.status_code == 409
+    assert response.json()['detail'] == REGISTRY_WRITE_BLOCKED_TEXT
+    assert terms == []
 
 
 # ─────────── R7: сбой os.replace на каждом публичном пути записи ────────────

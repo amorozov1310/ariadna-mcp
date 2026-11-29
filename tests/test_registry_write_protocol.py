@@ -404,6 +404,8 @@ def test_same_409_text_on_all_write_routes(tmp_path, monkeypatch):
         ('delete', '/api/projects/p', None),
         ('post', '/api/projects/p/base', {'base_project': ''}),
         ('post', '/api/projects/p/comparison', {'base_project': ''}),
+        ('post', '/api/projects/p/glossary', {'target': 'Справочник.X', 'terms': 'икс'}),
+        ('post', '/api/projects/p/glossary/no-such/delete', {}),
     ]
     for method, url, data in requests:
         if data is None:
