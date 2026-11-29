@@ -15,7 +15,7 @@ import time
 import os
 import threading
 from collections import OrderedDict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from functools import partial
@@ -146,6 +146,10 @@ REGISTRY_WRITE_BLOCKED_TEXT = ('реестр занят другим проце�
 # R11: сколько ждать фоновые отчётные записи перед удалением файлов проекта.
 _REPORT_JOBS_WAIT_SEC = 30
 
+# R11: сколько ждать открытие индекса другим потоком при закрытии и в get_db;
+# ожидание всегда с этим пределом (см. _wait_bounded).
+_DB_OPEN_WAIT_SEC = 5
+
 
 def _close_lock_handle(handle) -> None:
     """Закрыть дескриптор файла межпроцессного замка: на Windows это fd из
@@ -220,6 +224,23 @@ def _copy_sqlite(src: Path, dst: Path) -> None:
         source.close()
 
 
+def _copy_sqlite_integrity(path: Path) -> None:
+    """R10: копия файла считается готовой, только если она открывается как
+    SQLite и проходит PRAGMA quick_check.
+
+    Сверка размера с основным файлом не годится: при открытом соединении
+    зафиксированные страницы остаются в -wal, и основной файл меньше
+    логического снимка — целая копия была бы отклонена, а копия, усечённая
+    до размера основного файла, — принята и опубликована повреждённой."""
+    try:
+        with closing(sqlite3.connect(str(path))) as check:
+            validity = check.execute('PRAGMA quick_check').fetchone()[0]
+    except sqlite3.DatabaseError as exc:
+        raise OSError(f'Копия {path} не открывается как база SQLite: {exc}') from exc
+    if validity != 'ok':
+        raise OSError(f'Копия {path} повреждена: {validity}')
+
+
 @dataclass
 class SourceInfo:
     id: str
@@ -272,6 +293,16 @@ class ProjectInfo:
     # get_update_conflicts пересекает доработки проекта. '' — не задан.
     release_project: str = ''
     platform_version: str = ''  # пусто — новейшая загруженная справка
+
+
+@dataclass
+class _RegistrySnapshot:
+    """Свежий разбор содержимого projects.json: проекты, карантинные записи
+    (casefold-конфликты), ожидающие удаления и признак устаревших полей."""
+    projects: dict[str, ProjectInfo]
+    quarantined: dict[str, ProjectInfo]
+    pending_deletions: set[str]
+    dropped: bool
 
 
 class ProjectManager:
@@ -401,8 +432,6 @@ class ProjectManager:
         # отклоняется; первый запуск (файла ещё не было) создаёт его с нуля.
         self._registry_file_known = False
         self._registry_error: str | None = None
-        self._registry_baseline: dict[str, dict] = {}
-        self._pending_baseline: set[str] = set()
         # Последняя сводка отличий по паре (проект, с чем, источник): (ключ,
         # BaseDiff) — см. _diff_between. На крупной конфигурации — секунды.
         self._base_diffs: OrderedDict[tuple, tuple] = OrderedDict()
@@ -782,54 +811,16 @@ class ProjectManager:
                            "используется прежний реестр")
             return cached if cached is not None else {}
 
-        migrated = False
-        pending_deletions: set[str] = set()
-        quarantined = {}
         if read is not None:
             sig, text = read
             try:
                 data = json.loads(text)
-                raw_pending = data.get('pending_deletions', [])
-                if isinstance(raw_pending, list):
-                    for pending_id in raw_pending:
-                        if not isinstance(pending_id, str):
-                            continue
-                        try:
-                            _validate_project_id(pending_id, allow_reserved=True,
-                                                allow_legacy_length=True)
-                        except ValueError:
-                            continue
-                        pending_deletions.add(pending_id)
-                projects = {}
-                project_ids_by_key = {}
-                for pid, pdata in data.get('projects', {}).items():
-                    project, dropped = self._project_from_dict(pdata)
-                    key = pid.casefold()
-                    previous = project_ids_by_key.get(key)
-                    if previous is not None:
-                        # Старый реестр с Capital/capital остаётся читаемым:
-                        # первый ID сохраняет доступ, последующие конфликтующие
-                        # записи карантинируются в памяти и не получают путь,
-                        # который на Windows совпадал бы с путём первого.
-                        logger.error("Конфликт ID проектов '%s' и '%s' (casefold=%s); "
-                                     "оставлен доступным '%s', '%s' пропущен. "
-                                     "Исправьте projects.json вручную.",
-                                     previous, pid, key, previous, pid)
-                        quarantined[pid] = project
-                        continue
-                    project_ids_by_key[key] = pid
-                    projects[pid] = project
-                    migrated = migrated or dropped
+                if not isinstance(data, dict) or not isinstance(data.get('projects'), dict):
+                    raise ValueError('неверная структура реестра')
+                snapshot = self._parse_registry_data(data)
             except (json.JSONDecodeError, TypeError, AttributeError, OSError, KeyError, ValueError) as exc:
-                migrated = False
                 self._registry_error = f'Повреждён projects.json: {exc}'
-                if read is not None:
-                    corrupt = self.registry_path.with_name(
-                        f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
-                    try:
-                        shutil.copy2(self.registry_path, corrupt)
-                    except OSError:
-                        logger.exception("Не удалось сохранить копию повреждённого projects.json")
+                self._quarantine_corrupt_registry()
                 logger.error("%s", self._registry_error)
                 if cached is not None:
                     # Файл, скорее всего, пишет другой процесс прямо сейчас.
@@ -841,31 +832,29 @@ class ProjectManager:
                 self._pending_project_deletions = set()
                 self._registry_sig = sig
                 self._registry_file_known = True
-                self._registry_baseline = {}
-                self._pending_baseline = set()
                 return self._registry
             self._registry_error = None
-            self._registry = projects
-            self._registry_quarantined = quarantined
-            self._pending_project_deletions = pending_deletions
+            self._registry = snapshot.projects
+            self._registry_quarantined = snapshot.quarantined
+            self._pending_project_deletions = snapshot.pending_deletions
             self._registry_sig = sig
             self._registry_file_known = True
-            self._registry_baseline = {
-                pid: self._project_to_dict(project)
-                for pid, project in {**projects, **quarantined}.items()
-            }
-            self._pending_baseline = set(pending_deletions)
         else:
             self._registry = {}
             self._pending_project_deletions = set()
             self._registry_sig = None
 
-        if migrated:
+        if read is not None and snapshot.dropped:
             # Записать сразу, чтобы отброшенные поля не разбирались заново
-            # при каждой загрузке.
+            # при каждой загрузке — той же единой точкой записи (R2).
+            def rewrite(disk, parsed):
+                disk['projects'] = {
+                    pid: self._project_to_dict(project)
+                    for pid, project in {**parsed.projects, **parsed.quarantined}.items()
+                }
+                disk['pending_deletions'] = sorted(parsed.pending_deletions)
             try:
-                self._registry_baseline = {}
-                self._save_registry()
+                self._mutate_registry(rewrite)
             except OSError:
                 logger.exception("Не удалось записать обновлённый реестр проектов")
             except RegistryWriteBlocked:
@@ -873,6 +862,57 @@ class ProjectManager:
                 logger.warning("Реестр требует миграции, но запись недоступна (только чтение)")
 
         return self._registry
+
+    def _parse_registry_data(self, data: dict) -> '_RegistrySnapshot':
+        """Разбор содержимого реестра — единственный валидатор и для чтения, и
+        для записи (R3). Записи проектов внутри 'projects' собираются в
+        ProjectInfo; структурно битая запись поднимает ValueError/TypeError —
+        запись реестра отклоняется, чтение держит прежний кэш."""
+        pending_deletions: set[str] = set()
+        raw_pending = data.get('pending_deletions', [])
+        if isinstance(raw_pending, list):
+            for pending_id in raw_pending:
+                if not isinstance(pending_id, str):
+                    continue
+                try:
+                    _validate_project_id(pending_id, allow_reserved=True,
+                                         allow_legacy_length=True)
+                except ValueError:
+                    continue
+                pending_deletions.add(pending_id)
+        projects: dict[str, ProjectInfo] = {}
+        quarantined: dict[str, ProjectInfo] = {}
+        project_ids_by_key: dict[str, str] = {}
+        dropped = False
+        for pid, pdata in data.get('projects', {}).items():
+            project, entry_dropped = self._project_from_dict(pdata)
+            key = pid.casefold()
+            previous = project_ids_by_key.get(key)
+            if previous is not None:
+                # Старый реестр с Capital/capital остаётся читаемым:
+                # первый ID сохраняет доступ, последующие конфликтующие
+                # записи карантинируются в памяти и не получают путь,
+                # который на Windows совпадал бы с путём первого.
+                logger.error("Конфликт ID проектов '%s' и '%s' (casefold=%s); "
+                             "оставлен доступным '%s', '%s' пропущен. "
+                             "Исправьте projects.json вручную.",
+                             previous, pid, key, previous, pid)
+                quarantined[pid] = project
+                continue
+            project_ids_by_key[key] = pid
+            projects[pid] = project
+            dropped = dropped or entry_dropped
+        return _RegistrySnapshot(projects, quarantined, pending_deletions, dropped)
+
+    def _quarantine_corrupt_registry(self) -> None:
+        """Копия повреждённого projects.json рядом с оригиналом — один файл
+        на каждый случай повреждения, как при чтении (R4)."""
+        corrupt = self.registry_path.with_name(
+            f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
+        try:
+            shutil.copy2(self.registry_path, corrupt)
+        except OSError:
+            logger.exception("Не удалось сохранить копию повреждённого projects.json")
 
     def _write_registry_file(self, data: dict):
         """Атомарная запись projects.json: другой процесс, перечитывающий
@@ -962,122 +1002,151 @@ class ProjectManager:
             'platform_version': proj.platform_version,
         }
 
-    def _save_registry(self, fields: set[str] | None = None):
-        """Записать реестр проектов (R2): прочитать файл под замком, изменить
-        только свои поля, опубликовать атомарно (temp + os.replace) и
-        перестроить кэш из записанного снимка. Файл недоступен — запись
-        отклоняется, файл не пересоздаётся (R3). Не используется
-        переиндексацией — см. _save_project_to_disk, узкая запись.
+    def _save_registry(self, mutator=None):
+        """Тонкая обёртка над _mutate_registry (R2/R3/R7).
 
-        fields — поля записи проекта, которыми владеет вызывающая операция:
-        на диск попадают только они (R2). None — полная запись (новый проект,
-        миграция реестра, удаление проекта).
+        mutator — функция (disk, snapshot), меняющая только свой проект или
+        своё поле на свежем снимке; False из mutator пропускает публикацию.
+        Все вызовы ядра передают mutator. Без mutator — прежнее поведение
+        «записать весь кэш» для сторонних вызовов, которые сами изменили
+        объекты кэша (тесты): это публикация кэша, а не штатный путь записи.
         """
-        # Именно текущий кэш, без повторного _load_registry(): вызывающий уже
-        # изменил в нём проект, а перечитывание (если файл успел поменять
-        # другой процесс) выбросило бы эти изменения. Порядок замков —
-        # «реестр → файловый» (R5): _registry_lock берём сами, чтобы ни один
-        # вызывающий не мог нарушить инвариант.
+        if mutator is not None:
+            return self._mutate_registry(mutator)
+
+        def publish_cache(disk, parsed):
+            for pid, project in {**self._registry, **self._registry_quarantined}.items():
+                disk['projects'][pid] = self._project_to_dict(project)
+            disk['pending_deletions'] = sorted(
+                set(disk.get('pending_deletions', [])) | set(self._pending_project_deletions))
+        return self._mutate_registry(publish_cache)
+
+    def _mutate_registry(self, mutator) -> None:
+        """Единая точка записи реестра (R2/R3/R7).
+
+        Под реестровым замком: перечитать файл с диска → полная проверка
+        структуры тем же валидатором, что при чтении (_parse_registry_data,
+        записи проектов внутри 'projects' включительно; пропавший,
+        синтаксически или структурно битый файл → RegistryWriteBlocked,
+        ничего не пишется) → применить mutator к свежему снимку (меняет
+        только свой проект/своё поле) → temp + os.replace → кэш =
+        записанный снимок. При любом сбое кэш = последний успешно записанный
+        снимок, временный файл удалён (_write_registry_file).
+
+        mutator: (disk: dict, snapshot: _RegistrySnapshot) -> None | False.
+        """
         with self._registry_lock():
             with self._registry_process_lock():
-                self._save_registry_unlocked(fields)
+                original = None
+                read = self._read_registry_text(wait=self._registry_known())
+                if read is None:
+                    if self._registry_file_known:
+                        # R3: файл был и пропал (замена через 9p) или не
+                        # читается — запись отклоняется, файл из кэша или
+                        # пустого словаря не пересоздаётся; кэш не обнуляется.
+                        logger.warning("projects.json недоступен при записи — запись отклонена, "
+                                       "файл не изменён")
+                        raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT)
+                    disk = {'projects': {}, 'pending_deletions': []}
+                    parsed = _RegistrySnapshot({}, {}, set(), False)
+                else:
+                    sig_before, text = read
+                    try:
+                        data = json.loads(text)
+                        if not isinstance(data, dict) or not isinstance(data.get('projects'), dict):
+                            raise ValueError('неверная структура реестра')
+                        parsed = self._parse_registry_data(data)
+                    except (json.JSONDecodeError, TypeError, AttributeError, KeyError, ValueError) as exc:
+                        self._registry_error = f'Повреждён projects.json: {exc}'
+                        self._quarantine_corrupt_registry()
+                        logger.error("%s", self._registry_error)
+                        raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT) from exc
+                    disk = data
+                # Снимок до правок — последний успешно записанный снимок:
+                # при сбое ниже кэш откатывается именно к нему (R7).
+                original = json.loads(json.dumps(disk))
+                try:
+                    if mutator(disk, parsed) is False:
+                        self._registry_error = None
+                        return False
+                    # Мутатор не должен сломать структуру: та же проверка,
+                    # что и для прочитанного файла.
+                    self._parse_registry_data(disk)
+                    sig = self._write_registry_file(disk)
+                except BaseException:
+                    self._rebuild_cache_from_data(original, None)
+                    raise
+                self._registry_file_known = True
+                self._registry_error = None
+                self._rebuild_cache_from_data(json.loads(json.dumps(disk)), sig)
+                return True
 
-    def _save_registry_unlocked(self, fields: set[str] | None = None):
-        if self._registry_error:
-            raise ValueError(self._registry_error)
-        current = self._registry if self._registry is not None else self._load_registry()
-        current_projects = dict(current)
-        current_projects.update(self._registry_quarantined)
-        serialized = {pid: self._project_to_dict(project)
-                      for pid, project in current_projects.items()}
-        read = self._read_registry_text(wait=self._registry_known())
-        if read is None:
-            if self._registry_file_known:
-                # R3: файл был и пропал (замена через 9p) или не читается —
-                # запись отклоняется, файл из кэша или пустого словаря не
-                # пересоздаётся; кэш не обнуляется.
-                logger.warning("projects.json недоступен при записи — запись отклонена, "
-                               "файл не изменён")
-                raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT)
-            disk = {'projects': {}, 'pending_deletions': []}
-        else:
-            try:
-                disk = json.loads(read[1])
-                if not isinstance(disk, dict) or not isinstance(disk.get('projects'), dict):
-                    raise ValueError('неверная структура реестра')
-            except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                self._registry_error = f'Повреждён projects.json: {exc}'
-                raise ValueError(self._registry_error) from exc
-        disk_projects = disk['projects']
-        try:
-            for pdata in disk_projects.values():
-                self._project_from_dict(pdata)
-        except (TypeError, AttributeError, KeyError, ValueError) as exc:
-            self._registry_error = f'Повреждён projects.json: {exc}'
-            corrupt = self.registry_path.with_name(
-                f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
-            try:
-                shutil.copy2(self.registry_path, corrupt)
-            except OSError:
-                logger.exception("Не удалось сохранить копию повреждённого projects.json")
-            raise ValueError(self._registry_error) from exc
-        # Применяем только изменения этого менеджера к самому свежему
-        # снимку под файловой блокировкой, сохраняя записи других процессов.
-        for pid in set(self._registry_baseline) - set(serialized):
-            disk_projects.pop(pid, None)
-        for pid, record in serialized.items():
-            baseline = self._registry_baseline.get(pid)
-            if baseline == record:
-                continue
-            disk_entry = disk_projects.get(pid)
-            if baseline is None or disk_entry is None or fields is None:
-                # Новая запись, проект удалён снаружи или полная запись
-                # (создание, миграция) — запись целиком.
-                disk_projects[pid] = record
-                continue
-            # R2: публикуются только поля, которыми владеет операция. Чужие
-            # неподтверждённые правки в памяти (например, status='indexing',
-            # выставленный переиндексацией до сбоя её записи) и поля,
-            # записанные другим менеджером процесса, на диск не попадают.
-            for key in fields:
-                if baseline.get(key) != record.get(key):
-                    disk_entry[key] = record[key]
-        pending = set(disk.get('pending_deletions', []))
-        pending.difference_update(self._pending_baseline - self._pending_project_deletions)
-        pending.update(self._pending_project_deletions - self._pending_baseline)
-        disk['pending_deletions'] = sorted(pending)
-        sig = self._write_registry_file(disk)
-        self._registry_file_known = True
-
-        # R2: кэш строится из записанного снимка, а не из локальных объектов.
-        # Локальный объект оставляем, только если его сериализация ровно
-        # совпала с записанной записью, — иначе берём объект из снимка.
-        written = json.loads(json.dumps(disk))
-        merged = {}
-        quarantined = {}
-        for pid, pdata in written['projects'].items():
-            local = current_projects.get(pid)
+    def _rebuild_cache_from_data(self, data: dict, sig) -> None:
+        """Кэш из снимка реестра (R2/R7): локальный объект сохраняется, только
+        если его сериализация ровно совпала с записью снимка, иначе берётся
+        объект из снимка. Записи, уже бывшие в карантине (casefold-конфликт),
+        остаются в карантине до полного перечитывания файла, как и раньше, —
+        иначе выжившая запись занимала бы путь удаляемого проекта посреди
+        его физического удаления."""
+        projects: dict[str, ProjectInfo] = {}
+        quarantined: dict[str, ProjectInfo] = {}
+        project_ids_by_key: dict[str, str] = {}
+        for pid, pdata in data.get('projects', {}).items():
+            local = (self._registry or {}).get(pid)
             if local is not None and self._project_to_dict(local) == pdata:
                 project = local
             else:
                 project, _ = self._project_from_dict(pdata)
-            (quarantined if pid in self._registry_quarantined
-             else merged)[pid] = project
-        self._registry = merged
+            key = pid.casefold()
+            previous = project_ids_by_key.get(key)
+            if previous is not None:
+                logger.error("Конфликт ID проектов '%s' и '%s' (casefold=%s); "
+                             "оставлен доступным '%s', '%s' пропущен. "
+                             "Исправьте projects.json вручную.",
+                             previous, pid, key, previous, pid)
+                quarantined[pid] = project
+                continue
+            project_ids_by_key[key] = pid
+            if pid in self._registry_quarantined:
+                quarantined[pid] = project
+            else:
+                projects[pid] = project
+        self._registry = projects
         self._registry_quarantined = quarantined
-        self._pending_project_deletions = set(written.get('pending_deletions', []))
-        self._registry_baseline = {
-            pid: self._project_to_dict(project)
-            for pid, project in {**merged, **quarantined}.items()
-        }
-        self._pending_baseline = set(self._pending_project_deletions)
-        # Подпись — записанного файла (снимается сразу после os.replace);
-        # None — кэш не сверен, следующее чтение перечитает файл.
+        self._pending_project_deletions = set(data.get('pending_deletions', []))
         self._registry_sig = sig
+
+    def registry_write_blocked_reason(self) -> str | None:
+        """R1/R3/R6: единая причина отказа записи для всех маршрутов (Web UI
+        и MCP); None — запись разрешена.
+
+        Кроме владения каталогом (R1) проверяет читаемость и структурную
+        целостность projects.json тем же валидатором, что и запись (R3):
+        пропавший или битый реестр отклоняет и запись словаря и другие
+        операции, не трогающие сам файл реестра.
+        """
+        if self.registry_readonly:
+            return REGISTRY_WRITE_BLOCKED_TEXT
+        with self._registry_lock():
+            read = self._read_registry_text(wait=self._registry_known())
+            if read is None:
+                if self._registry_file_known:
+                    logger.warning("projects.json недоступен — запись отклонена, файл не изменён")
+                    return REGISTRY_WRITE_BLOCKED_TEXT
+                return None   # первого файла ещё не было — создание разрешено
+            try:
+                data = json.loads(read[1])
+                if not isinstance(data, dict) or not isinstance(data.get('projects'), dict):
+                    raise ValueError('неверная структура реестра')
+                self._parse_registry_data(data)
+            except (json.JSONDecodeError, TypeError, AttributeError, KeyError, ValueError):
+                return REGISTRY_WRITE_BLOCKED_TEXT
+        return None
 
     def _save_project_to_disk(self, project_id: str, project: 'ProjectInfo | None' = None):
         """Записать результат переиндексации одного проекта, перечитав файл
-        и не трогая остальные проекты (Этап 4/D7).
+        и не трогая остальные проекты (Этап 4/D7) — тонкая обёртка над
+        _mutate_registry (R2/R3/R7).
 
         reindex() держит свой объект проекта всё время прогона и передаёт
         его сюда: реестр за это время мог перечитаться, и registry[project_id]
@@ -1088,54 +1157,19 @@ class ProjectManager:
         диске, чтобы не потерять источник, добавленный через Web UI во время
         долгого прогона, и не вернуть удалённый.
         """
-        # Порядок замков — «реестр → файловый» (R5).
-        with self._registry_lock():
-            with self._registry_process_lock():
-                self._save_project_to_disk_locked(project_id, project)
-
-    def _save_project_to_disk_locked(self, project_id: str, project: 'ProjectInfo | None'):
-        if self._registry_error and self._registry is None:
-            raise ValueError(self._registry_error)
         if project is None:
-            project = self._load_registry().get(project_id)
+            with self._registry_lock():
+                project = self._load_registry().get(project_id)
             if project is None:
                 return
+        snapshot_project = project
 
-        # Основа — файл на диске. Если его нет или он не читается (замена
-        # через 9p другим процессом), а реестр этому экземпляру известен, —
-        # запись отклоняется (R3): файл из кэша не пересоздаётся и не
-        # перезаписывается, иначе реестр потерял бы чужие проекты или
-        # опубликовал неподтверждённое состояние.
-        disk = None
-        read = self._read_registry_text(wait=self._registry_known())
-        if read is None:
-            if self._registry_known():
-                logger.warning("projects.json недоступен при записи статуса проекта %s — "
-                               "запись отклонена, файл не изменён", project_id)
-                raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT)
-            disk = {'projects': {}, 'pending_deletions': []}
-        else:
-            try:
-                disk = json.loads(read[1])
-            except (json.JSONDecodeError, TypeError):
-                disk = None
-            if not isinstance(disk, dict) or not isinstance(disk.get('projects'), dict):
-                corrupt = self.registry_path.with_name(
-                    f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
-                try:
-                    shutil.copy2(self.registry_path, corrupt)
-                except OSError:
-                    logger.exception("Не удалось сохранить копию повреждённого projects.json")
-                if self._registry is None:
-                    self._registry_error = 'Повреждён projects.json: неверная структура реестра'
-                # R3: повреждённый реестр не перезаписывается из памяти — отказ.
-                raise RegistryWriteBlocked(REGISTRY_WRITE_BLOCKED_TEXT)
-        projects = disk.setdefault('projects', {})
-        ours = self._project_to_dict(project)
-        entry = projects.get(project_id)
-        if entry is None:
-            projects[project_id] = ours
-        else:
+        def mutate(disk, parsed):
+            ours = self._project_to_dict(snapshot_project)
+            entry = disk['projects'].get(project_id)
+            if entry is None:
+                disk['projects'][project_id] = ours
+                return
             entry['status'] = ours['status']
             entry['index_stats'] = ours['index_stats']
             our_sources = {s['id']: s for s in ours['sources']}
@@ -1145,11 +1179,7 @@ class ProjectManager:
                     continue
                 src['indexed_at'] = mine['indexed_at']
 
-        self._write_registry_file(disk)
-        self._registry_file_known = True
-        # Кэш этого экземпляра с записанным файлом не совпадает (остальные
-        # проекты и источники взяты с диска) — перечитать при следующем обращении.
-        self._registry_sig = None
+        self._mutate_registry(mutate)
 
     # ============================================
     # PROJECT CRUD
@@ -1200,13 +1230,20 @@ class ProjectManager:
         except OSError as exc:
             raise ValueError(f"Не удалось создать каталог проекта «{project_id}»: {exc}") from exc
 
-        registry[project_id] = project
-        try:
-            self._save_registry()
-        except Exception:
-            registry.pop(project_id, None)
-            raise
-        return project
+        def mutate(disk, parsed):
+            existing = next((pid for pid in parsed.projects
+                             if pid.casefold() == project_id.casefold()), None)
+            if existing is not None:
+                raise ValueError(f"Project '{existing}' already exists (IDs are case-insensitive).")
+            if (project_id.casefold() in self._deleting_projects or
+                    any(pid.casefold() == project_id.casefold()
+                        for pid in parsed.pending_deletions)):
+                raise ValueError(f"Проект с ID '{project_id}' ещё удаляется.")
+            disk['projects'][project_id] = self._project_to_dict(project)
+
+        # R2/R3/R7: только своя запись на свежем снимке — единая точка записи.
+        self._mutate_registry(mutate)
+        return self._load_registry()[project_id]
 
     def get_project(self, project_id: str) -> ProjectInfo:
         """Get project by ID. Raises KeyError if not found."""
@@ -1227,10 +1264,16 @@ class ProjectManager:
                         previous[key] = getattr(project, key)
                         setattr(project, key, value)
                 try:
-                    # R2: на диск — только поля этой операции; чужие
-                    # неподтверждённые правки (status от переиндексации и др.)
-                    # не публикуются.
-                    self._save_registry(fields=set(previous))
+                    # R2: на диск — только поля этой операции на свежем снимке;
+                    # чужие неподтверждённые правки (status от переиндексации
+                    # и др.) не публикуются.
+                    def mutate(disk, parsed):
+                        entry = disk['projects'].get(project_id)
+                        if entry is None:
+                            raise KeyError(f"Project '{project_id}' not found")
+                        for key, value in previous.items():
+                            entry[key] = getattr(project, key)
+                    self._mutate_registry(mutate)
                 except Exception:
                     for key, value in previous.items():
                         setattr(project, key, value)
@@ -1358,15 +1401,14 @@ class ProjectManager:
             report_dir = current_index_root / '.ariadna-service' / 'reports' / physical_id
             registered = registered_id is not None
             if registered:
-                project_record = registry.pop(registered_id)
-                pending_before = set(self._pending_project_deletions)
-                self._pending_project_deletions.add(registered_id)
-                try:
-                    self._save_registry()
-                except Exception:
-                    registry[registered_id] = project_record
-                    self._pending_project_deletions = pending_before
-                    raise
+                def unregister(disk, parsed):
+                    if registered_id not in disk.get('projects', {}):
+                        return False
+                    disk['projects'].pop(registered_id, None)
+                    pending = set(disk.get('pending_deletions', []))
+                    pending.add(registered_id)
+                    disk['pending_deletions'] = sorted(pending)
+                self._mutate_registry(unregister)
             elif (pending_id is None and
                   not (self._index_path(project_id).is_file() or
                        self._index_path(project_id, legacy=True).is_file() or
@@ -1451,8 +1493,10 @@ class ProjectManager:
                       (project_dir, index_parent, legacy_report_dir, report_dir))
         service_paths = (self.platform_help.root, service_reports_root,
                          service_root / '.ariadna-service')
-        other_project_paths = [self.projects_dir / pid for pid in registry]
-        other_project_paths += [current_index_root / pid for pid in registry]
+        # Свежий список чужих проектов: локальная переменная registry —
+        # снимок до снятия удаляемого проекта из реестра.
+        other_project_paths = [self.projects_dir / pid for pid in self._load_registry()]
+        other_project_paths += [current_index_root / pid for pid in self._load_registry()]
         protected_roots = tuple(dict.fromkeys((*protected_roots, *other_project_paths)))
         roots = {project_dir: self.projects_dir,
                  index_parent: current_index_root,
@@ -1531,13 +1575,15 @@ class ProjectManager:
                 try:
                     # Финализируем только свой резерв на основании свежего файла:
                     # полный кэш этого процесса мог пропустить чужую запись.
-                    disk = json.loads(self.registry_path.read_text(encoding='utf-8'))
-                    pending = disk.get('pending_deletions', [])
-                    disk['pending_deletions'] = [pid for pid in pending if pid != pending_id]
-                    self._write_registry_file(disk)
-                    self._pending_project_deletions.discard(pending_id)
-                    # После удаления первого casefold-конфликта прежняя карантинная запись
-                    # становится обычным проектом; перечитываем опубликованный файл.
+                    def finalize(disk, parsed):
+                        disk['pending_deletions'] = [
+                            pid for pid in disk.get('pending_deletions', [])
+                            if pid != pending_id]
+                    self._mutate_registry(finalize)
+                    # После удаления первого casefold-конфликта прежняя карантинная
+                    # запись становится обычным проектом — принудительно
+                    # перечитываем опубликованный файл (в кэше она до сих пор в
+                    # карантине, чтобы не занимать путь удаляемого проекта).
                     self._registry_sig = None
                     self._load_registry()
                 except Exception as exc:
@@ -1606,19 +1652,21 @@ class ProjectManager:
 
             source = SourceInfo(id=source_id, label=label, source_type=source_type,
                                 xml_path=xml_path)
-            with self._registry_lock():
-                # Реестр мог измениться, пока распаковывался архив.
-                project = self.get_project(project_id)
-                check_new(project)
-                project.sources.append(source)
-                try:
-                    self._save_registry(fields={'sources'})
-                except Exception:
-                    # R7: сбой записи — правка в памяти откатывается, кэш
-                    # остаётся сверенным с диском.
-                    project.sources.remove(source)
-                    raise
-            return source
+            # R2: на свежий снимок добавляется только свой источник; список
+            # sources из кэша целиком не переписывается — источники, добавленные
+            # другим менеджером при совпавшей сигнатуре, не откатываются.
+            def mutate(disk, parsed):
+                project = parsed.projects.get(project_id)
+                if project is None:
+                    raise KeyError(f"Project '{project_id}' not found")
+                if any(s.id.casefold() == source_id.casefold() for s in project.sources):
+                    raise ValueError(f"Source '{source_id}' already exists in project '{project_id}'")
+                disk['projects'][project_id].setdefault('sources', []).append(asdict(source))
+            self._mutate_registry(mutate)
+            # Возвращается объект из записанного снимка: правки вызывающего
+            # (например, xml_path в тестах) попадают в кэш и публикуются.
+            return next((s for s in self.get_project(project_id).sources
+                         if s.id == source_id), source)
         finally:
             with self._registry_lock():
                 self._source_reservations.discard(reservation)
@@ -1637,19 +1685,18 @@ class ProjectManager:
         with self._no_reindex(project_id):
             # R5: порядок замков «реестр → файловый» без исключений —
             # реестровый замок берётся ДО файлового замка транзакции источника
-            # и держится всё время операции. Обратный порядок давал
-            # взаимоблокировку ABBA (реестр ждёт файл, файл ждёт реестр).
-            with self._registry_lock():
-                source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
-                if source is None:
-                    raise ValueError(f"Source '{source_id}' not found in project '{project_id}'")
-                workspace = self._source_delta_workspace(project_id, source_id)
-                root = self._source_file_root(project_id, source_id, source)
-                with source_delta.transaction_lock(workspace):
-                    if not self._recover_source_delta(project_id, source_id, root, workspace, lock_held=True):
-                        raise source_delta.DeltaError("Не удалось восстановить предыдущую операцию с источником")
-                    return self._update_source_unlocked(project_id, source_id, label, source_type,
-                                                        xml_archive, xml_archive_filename)
+            # и держится всё время операции (единый помощник _source_transaction).
+            # Обратный порядок давал взаимоблокировку ABBA.
+            source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
+            if source is None:
+                raise ValueError(f"Source '{source_id}' not found in project '{project_id}'")
+            workspace = self._source_delta_workspace(project_id, source_id)
+            root = self._source_file_root(project_id, source_id, source)
+            with self._source_transaction(workspace):
+                if not self._recover_source_delta(project_id, source_id, root, workspace, lock_held=True):
+                    raise source_delta.DeltaError("Не удалось восстановить предыдущую операцию с источником")
+                return self._update_source_unlocked(project_id, source_id, label, source_type,
+                                                    xml_archive, xml_archive_filename)
 
     def _update_source_unlocked(
         self,
@@ -1705,20 +1752,23 @@ class ProjectManager:
         # Reset indexed timestamp so dashboard shows source needs reindex
         changes['indexed_at'] = ''
 
-        with self._registry_lock():
-            source = find_source()          # реестр мог измениться за распаковку
-            previous = {key: getattr(source, key) for key in changes}
-            for key, value in changes.items():
-                setattr(source, key, value)
-            try:
-                self._save_registry(fields={'sources'})
-            except Exception:
-                # R7: сбой записи — правки в памяти откатываются к состоянию
-                # диска, кэш остаётся сверенным с файлом.
-                for key, value in previous.items():
-                    setattr(source, key, value)
-                raise
-        return source
+        # R2: на свежий снимок меняется только свой источник — весь список
+        # sources из кэша не переписывается, метка соседнего источника,
+        # записанная другим менеджером при совпавшей сигнатуре, не откатывается.
+        def mutate(disk, parsed):
+            project = parsed.projects.get(project_id)
+            if project is None:
+                raise KeyError(f"Project '{project_id}' not found")
+            if not any(s.id == source_id for s in project.sources):
+                raise ValueError(f"Source '{source_id}' not found in project '{project_id}'")
+            for src in disk['projects'][project_id].get('sources', []):
+                if src.get('id') == source_id:
+                    for key, value in changes.items():
+                        src[key] = value
+                    return
+            raise ValueError(f"Source '{source_id}' not found in project '{project_id}'")
+        self._mutate_registry(mutate)
+        return next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
 
     def preview_remove_source(self, project_id: str, source_id: str) -> dict:
         """
@@ -1781,7 +1831,9 @@ class ProjectManager:
                 return
             workspace = self._source_delta_workspace(project_id, source_id)
             root = self._source_file_root(project_id, source_id, source)
-            with source_delta.transaction_lock(workspace):
+            # R5: файловый замок — только через единый помощник, держащий
+            # реестровый замок (порядок «реестр → файловый»).
+            with self._source_transaction(workspace):
                 if not self._recover_source_delta(project_id, source_id, root, workspace, lock_held=True):
                     raise source_delta.DeltaError("Не удалось восстановить предыдущую операцию с источником")
                 self._remove_source(project_id, source_id)
@@ -1829,17 +1881,14 @@ class ProjectManager:
             if not result:
                 raise OSError(result.reason or f'Не удалось удалить источник {source_dir}')
 
-        # Remove from registry
-        with self._registry_lock():
-            project = self.get_project(project_id)
-            previous_sources = project.sources
-            project.sources = [s for s in project.sources if s.id != source_id]
-            try:
-                self._save_registry(fields={'sources'})
-            except Exception:
-                # R7: сбой записи — правка в памяти откатывается.
-                project.sources = previous_sources
-                raise
+        # Remove from registry — только своя запись на свежем снимке (R2/R7).
+        def mutate(disk, parsed):
+            entry = disk['projects'].get(project_id)
+            if entry is None:
+                return False
+            entry['sources'] = [s for s in entry.get('sources', [])
+                                if s.get('id') != source_id]
+        self._mutate_registry(mutate)
 
     def source_path(self, project_id: str, rel: str) -> Path:
         """Путь к каталогу источника (xml_path).
@@ -1866,6 +1915,30 @@ class ProjectManager:
     def _source_delta_workspace(self, project_id: str, source_id: str) -> Path:
         return self.projects_dir / project_id / '.source-delta' / source_id
 
+    @contextmanager
+    def _source_transaction(self, workspace: Path):
+        """R5: единая точка входа в файловый замок транзакции источника.
+
+        Помощник сам берёт реестровый замок ДО файлового — порядок
+        «реестр → файловый» соблюдается независимо от вызывающего, обратный
+        порядок давал взаимоблокировку ABBA. Все пути к
+        source_delta.transaction_lock идут через этот помощник; проверка в
+        коде на точке захвата файлового замка: текущий поток обязан держать
+        реестровый замок, иначе AssertionError — обходной путь падает в
+        тестах (test_registry_mutation.py, R5).
+        """
+        with self._registry_lock():
+            # Проверка на точке захвата файлового замка (R5) — по реальному
+            # замку из модульной карты, а не по self._registry_lock(): тесты
+            # подменяют метод, инвариант же обязан держаться всегда. Карта
+            # слабая (WeakValueDictionary): замок жив, пока кто-то держит его
+            # в секции with, поэтому проверка не создаёт сильных ссылок.
+            real_lock = _REGISTRY_LOCKS.get(self._registry_lock_key)
+            if real_lock is None or not real_lock._is_owned():
+                raise AssertionError('файловый замок источника взят без реестрового замка (R5)')
+            with source_delta.transaction_lock(workspace):
+                yield
+
     def _recover_source_delta(self, project_id: str, source_id: str, root: Path,
                               workspace: Path, *, lock_held: bool = False) -> bool:
         """Восстановить файлы и регистрацию пути из журнала одной транзакции."""
@@ -1874,20 +1947,26 @@ class ProjectManager:
             data = json.loads(journal.read_text('utf-8')) if journal.exists() else {}
         except (OSError, ValueError):
             data = {}
-        recovered = source_delta.recover(root, workspace, lock_held=lock_held)
+        if lock_held:
+            recovered = source_delta.recover(root, workspace, lock_held=True)
+        else:
+            # R5: файловый замок — только через единый помощник, который сам
+            # держит реестровый замок (порядок «реестр → файловый»).
+            with self._source_transaction(workspace):
+                recovered = source_delta.recover(root, workspace, lock_held=True)
         if recovered and not data.get('committed') and 'prior_xml_path' in data:
-            with self._registry_lock():
-                project = self._load_registry().get(project_id)
-                source = next((s for s in project.sources if s.id == source_id), None) if project else None
-                if source is not None and source.xml_path != data['prior_xml_path']:
-                    previous = source.xml_path
-                    source.xml_path = data['prior_xml_path']
-                    try:
-                        self._save_registry(fields={'sources'})
-                    except Exception:
-                        # R7: сбой записи — правка в памяти откатывается.
-                        source.xml_path = previous
-                        raise
+            def restore(disk, parsed):
+                project = parsed.projects.get(project_id)
+                if project is None:
+                    return
+                source = next((s for s in project.sources if s.id == source_id), None)
+                if source is None or source.xml_path == data['prior_xml_path']:
+                    return False
+                for src in disk['projects'][project_id].get('sources', []):
+                    if src.get('id') == source_id:
+                        src['xml_path'] = data['prior_xml_path']
+            # R2/R3/R7: только путь своего источника на свежем снимке.
+            self._save_registry(restore)
         return recovered
 
     def _ensure_sources_recoverable(self, project_id: str) -> None:
@@ -1895,7 +1974,9 @@ class ProjectManager:
             root = self._source_file_root(project_id, source.id, source)
             workspace = self._source_delta_workspace(project_id, source.id)
             try:
-                with source_delta.transaction_lock(workspace):
+                # R5: файловый замок — только через единый помощник,
+                # держащий реестровый замок.
+                with self._source_transaction(workspace):
                     recovered = self._recover_source_delta(project_id, source.id, root, workspace,
                                                            lock_held=True)
             except source_delta.DeltaBusy as exc:
@@ -1928,7 +2009,9 @@ class ProjectManager:
         if source is not None:
             workspace = self._source_delta_workspace(project_id, source_id)
             try:
-                with source_delta.transaction_lock(workspace):
+                # R5: файловый замок — только через единый помощник,
+                # держащий реестровый замок.
+                with self._source_transaction(workspace):
                     recovered = self._recover_source_delta(
                         project_id, source_id,
                         self._source_file_root(project_id, source_id, source),
@@ -1952,23 +2035,28 @@ class ProjectManager:
                     has_files = True
                     break
         if has_files:
-            with self._registry_lock():
-                source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
-                if source is not None and not source.xml_path:
-                    source.xml_path = f'sources/{source_id}/xml'
-                    try:
-                        self._save_registry(fields={'sources'})
-                    except Exception:
-                        # R7: сбой записи — правка в памяти откатывается.
-                        source.xml_path = ''
-                        raise
+            # R2/R7: только путь своего источника на свежем снимке.
+            def mutate(disk, parsed):
+                project = parsed.projects.get(project_id)
+                if project is None:
+                    return False
+                source = next((s for s in project.sources if s.id == source_id), None)
+                if source is None or source.xml_path:
+                    return False
+                for src in disk['projects'][project_id].get('sources', []):
+                    if src.get('id') == source_id:
+                        src['xml_path'] = f'sources/{source_id}/xml'
+                        return
+            self._mutate_registry(mutate)
 
     def source_file_manifest(self, project_id: str, source_id: str) -> dict:
         """Файловый манифест выгрузки; кэш расположен рядом с проектом, вне xml/."""
         with self._no_reindex(project_id):
             root = self._source_file_root(project_id, source_id)
             workspace = self._source_delta_workspace(project_id, source_id)
-            with source_delta.transaction_lock(workspace):
+            # R5: файловый замок — только через единый помощник, держащий
+            # реестровый замок.
+            with self._source_transaction(workspace):
                 if not self._recover_source_delta(project_id, source_id, root, workspace, lock_held=True):
                     raise source_delta.DeltaError("Не удалось восстановить предыдущую операцию с источником")
                 return source_delta.manifest(root, self._source_manifest_cache_path(project_id, source_id))
@@ -1987,7 +2075,9 @@ class ProjectManager:
             workspace = self._source_delta_workspace(project_id, source_id)
             # Восстановить предыдущую транзакцию до вычисления версии, иначе
             # base_version может описать файлы, которые сейчас откатятся.
-            with source_delta.transaction_lock(workspace):
+            # R5: файловый замок — только через единый помощник, держащий
+            # реестровый замок.
+            with self._source_transaction(workspace):
                 if not self._recover_source_delta(project_id, source_id, root, workspace, lock_held=True):
                     raise source_delta.DeltaError("Не удалось восстановить предыдущую операцию с источником")
                 cache = self._source_manifest_cache_path(project_id, source_id)
@@ -1999,29 +2089,39 @@ class ProjectManager:
                 registered = False
                 prior_xml_path = source.xml_path
                 if not source.xml_path:
-                    with self._registry_lock():
-                        source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
-                        if source is not None:
-                            source.xml_path = f'sources/{source_id}/xml'
-                            try:
-                                self._save_registry(fields={'sources'})
-                            except Exception:
-                                # R7: сбой записи — правка в памяти откатывается.
-                                source.xml_path = ''
-                                raise
-                            registered = True
+                    def register(disk, parsed):
+                        project = parsed.projects.get(project_id)
+                        if project is None:
+                            return False
+                        fresh = next((s for s in project.sources if s.id == source_id), None)
+                        if fresh is None or fresh.xml_path:
+                            return False
+                        for src in disk['projects'][project_id].get('sources', []):
+                            if src.get('id') == source_id:
+                                src['xml_path'] = f'sources/{source_id}/xml'
+                                return
+                    # R2/R7: только путь своего источника на свежем снимке.
+                    registered = bool(self._save_registry(register))
                 try:
                     return source_delta.apply(root, archive, target_manifest, base_version, current,
                                               workspace, lock_held=True,
                                               journal_context={'prior_xml_path': prior_xml_path})
                 except Exception:
                     if registered:
-                        with self._registry_lock():
-                            source = next((s for s in self.get_project(project_id).sources
-                                           if s.id == source_id), None)
-                            if source is not None and source.xml_path == f'sources/{source_id}/xml':
-                                source.xml_path = ''
-                                self._save_registry(fields={'sources'})
+                        def compensate(disk, parsed):
+                            project = parsed.projects.get(project_id)
+                            if project is None:
+                                return False
+                            fresh = next((s for s in project.sources if s.id == source_id), None)
+                            if fresh is None or fresh.xml_path != f'sources/{source_id}/xml':
+                                return False
+                            for src in disk['projects'][project_id].get('sources', []):
+                                if src.get('id') == source_id:
+                                    src['xml_path'] = ''
+                                    return
+                        # Компенсация — та же единая точка записи (R7): при её
+                        # сбое кэш откатывается к последнему записанному снимку.
+                        self._save_registry(compensate)
                     raise
 
 
@@ -2092,12 +2192,11 @@ class ProjectManager:
                 new.parent.mkdir(parents=True, exist_ok=True)
                 started = time.monotonic()
                 _copy_sqlite(old, tmp)
-                # R10: копия готова только при совпадении размера с источником —
-                # оборванная копия не публикуется как готовый индекс и проект
-                # не попадает в список перенесённых.
-                if tmp.stat().st_size != old.stat().st_size:
-                    raise OSError(f'Неполная копия индекса {old}: {tmp.stat().st_size} '
-                                  f'из {old.stat().st_size} байт')
+                # R10: копия готова, только если открывается как SQLite и
+                # проходит quick_check. Сверка размера с основным файлом не
+                # годится: WAL делает основной файл меньше логического снимка,
+                # и целая копия была бы отклонена, а усечённая — принята.
+                _copy_sqlite_integrity(tmp)
                 self._retire_project_db(project.id)
                 replace_with_retry(tmp, new)
             except Exception:
@@ -2172,8 +2271,10 @@ class ProjectManager:
                 old_db.retire()
             if not is_opener:
                 # Ждём открытие этого индекса вне общей блокировки и затем
-                # заново проверяем пул/реестр.
-                event.wait()
+                # заново проверяем пул/реестр. R11: ожидание ограничено единым
+                # помощником — ни одного wait()/join() без таймаута.
+                self._wait_bounded(event, _DB_OPEN_WAIT_SEC,
+                                   f'открытие индекса {project_id}')
                 continue
             db = None
             try:
@@ -2446,7 +2547,14 @@ class ProjectManager:
             project.base_project = base_id
             project.release_project = release_id
             try:
-                self._save_registry(fields={'base_project', 'release_project'})
+                # R2: только свои поля на свежем снимке.
+                def mutate(disk, parsed):
+                    entry = disk['projects'].get(project_id)
+                    if entry is None:
+                        raise KeyError(f"Project '{project_id}' not found")
+                    entry['base_project'] = base_id
+                    entry['release_project'] = release_id
+                self._mutate_registry(mutate)
             except Exception:
                 # R7: сбой записи — правки в памяти откатываются.
                 project.base_project, project.release_project = previous
@@ -3958,16 +4066,34 @@ class ProjectManager:
     # HELPERS
     # ============================================
 
-    @staticmethod
-    def _join_bounded(threads: list[threading.Thread], timeout: float, what: str) -> None:
-        """Дождаться фоновых потоков с ограничением (R11): по истечении — в
-        лог имя оставшегося потока, закрытие продолжается, а не делает вид,
-        что поток завершён."""
-        for thread in threads:
-            thread.join(timeout=timeout)
-            if thread.is_alive():
+    def _wait_bounded(self, waiter, timeout: float, what: str) -> bool:
+        """R11: единый ограниченный помощник ожидания на пути закрытия.
+
+        Поток — join(timeout) и is_alive(); событие — wait(timeout) и
+        is_set(). По истечении — в лог имя неостановленного потока (или
+        описание ожидания) и явная ошибка вместо тихого продолжения.
+        Ни одного wait()/join() без таймаута на пути close_all.
+        """
+        if isinstance(waiter, threading.Thread):
+            waiter.join(timeout)
+            if waiter.is_alive():
                 logger.error("Фоновый поток %s (%s) не завершился за %.0f с — закрытие продолжается",
-                             thread.name, what, timeout)
+                             waiter.name, what, timeout)
+                return False
+            return True
+        waiter.wait(timeout)
+        if not waiter.is_set():
+            logger.error("Ожидание %s не завершилось за %.0f с — закрытие продолжается",
+                         what, timeout)
+            return False
+        return True
+
+    def _join_bounded(self, threads: list[threading.Thread], timeout: float, what: str) -> None:
+        """Дождаться списка фоновых потоков с ограничением (R11) — через
+        единый помощник _wait_bounded: имя оставшегося потока — в лог,
+        закрытие продолжается, а не делает вид, что поток завершён."""
+        for thread in threads:
+            self._wait_bounded(thread, timeout, what)
 
     def close_all(self):
         """Close all open database connections."""
@@ -3979,7 +4105,9 @@ class ProjectManager:
             if trim_stop is not None:
                 trim_stop.set()
         if trim_thread is not None:
-            trim_thread.join(timeout=5)
+            # R11: ожидание ограничено тем же помощником — имя
+            # неостановленного потока попадает в лог.
+            self._wait_bounded(trim_thread, 5, 'очистка читателей SQLite')
         with self._base_diff_lock:
             self._closing_checks = True
         # Фоновые переиндексации и сравнения (warm_diffs) работают с индексами —
@@ -4011,10 +4139,13 @@ class ProjectManager:
             with self._db_pins_changed:
                 self._closing = True
                 self._pool_generation += 1
-                opening = list(self._db_opening.values())
+                opening = list(self._db_opening.items())
                 self._db_pins_changed.notify_all()
-            for event in opening:
-                event.wait()
+            for project_id, event in opening:
+                # R11: ожидание открытия индекса ограничено единым помощником
+                # (wait с таймаутом) — неостановленное ожидание пишется в лог.
+                self._wait_bounded(event, _DB_OPEN_WAIT_SEC,
+                                   f'открытие индекса {project_id}')
             with self._db_lock:
                 pool = list(self._db_pool.values())
             # Report workers release project pins through _db_lock, so never
