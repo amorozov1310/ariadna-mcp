@@ -16,6 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.core.archives import UnsafeArchiveError, extract_archive
+from src.core import archives
 from src.core.project_manager import ProjectManager
 
 
@@ -71,6 +72,20 @@ def test_valid_zip_and_tar_are_extracted(root):
                     'x.tar.gz', root / 't')
     assert (root / 't' / 'CommonModules' / 'M' / 'Ext' / 'Module.bsl').read_bytes() == b'code'
     assert _leftovers(root) == []
+
+
+def test_extract_checks_allowed_root_before_spooling(root, monkeypatch):
+    allowed = root / 'allowed'
+    allowed.mkdir()
+    destination = root / 'outside' / 'project' / 'xml'
+
+    def unexpected_spool(*args, **kwargs):
+        pytest.fail('архив нельзя сохранять до проверки allowed_root')
+
+    monkeypatch.setattr(archives, '_spool', unexpected_spool)
+    with pytest.raises(OSError, match='Каталог назначения'):
+        extract_archive(_zip({'a.xml': b'1'}), 'x.zip', destination, allowed_root=allowed)
+    assert not (root / 'outside').exists()
 
 
 def test_unknown_extension_is_detected(root):
@@ -134,6 +149,27 @@ def test_bad_limit_values_fall_back_to_defaults(root, monkeypatch):
     monkeypatch.setenv('ARIADNA_ARCHIVE_MAX_BYTES', '0')
     extract_archive(_zip({'a': b'1'}), 'x.zip', root / 'xml')
     assert (root / 'xml' / 'a').exists()
+
+
+def test_extract_replaces_link_without_touching_its_target(root):
+    """Ссылка на месте прежней выгрузки заменяется новым каталогом, а
+    содержимое цели ссылки остаётся нетронутым."""
+    import os
+
+    outside = root / 'outside'
+    outside.mkdir()
+    (outside / 'keep.txt').write_bytes(b'keep')
+    dest = root / 'xml'
+    try:
+        dest.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        if os.name not in {'nt', 'posix'}:
+            pytest.skip(f'directory symlinks are unsupported: {exc}')
+        pytest.fail(f'directory symlink creation failed on supported platform: {exc}')
+    extract_archive(_zip({'a.xml': b'1'}), 'x.zip', dest)
+    assert not dest.is_symlink()
+    assert (dest / 'a.xml').read_bytes() == b'1'
+    assert (outside / 'keep.txt').read_bytes() == b'keep'
 
 
 def test_rejected_update_keeps_previous_dump():

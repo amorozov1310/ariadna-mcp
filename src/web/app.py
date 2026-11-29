@@ -87,6 +87,15 @@ def _all_projects() -> list[dict]:
         return []
 
 
+def _registry_readonly_reason() -> str:
+    """R1: каталог данных занят другим процессом — баннер «только чтение»
+    на каждой странице и скрытие действий записи."""
+    pm = get_pm()
+    if getattr(pm, 'registry_readonly', False):
+        return getattr(pm, 'registry_readonly_reason', '') or 'запись недоступна'
+    return ''
+
+
 def _fmt_int(value) -> str:
     """534157 → '534 157' (U10). Non-numbers pass through untouched."""
     try:
@@ -115,6 +124,7 @@ def _asset_version() -> str:
 
 templates.env.globals['all_projects'] = _all_projects
 templates.env.globals['asset_v'] = _asset_version()
+templates.env.globals['registry_readonly_reason'] = _registry_readonly_reason
 templates.env.filters['num'] = _fmt_int
 
 

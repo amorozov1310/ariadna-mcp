@@ -15,9 +15,29 @@ from ..core.parser_fingerprint import index_uses_old_parser
 from ..core.platform_check import (LEVELS, ReportUnavailable, check_calls, check_index,
                                    old_index_message)
 from ..core.platform_help import KINDS, KIND_ALIASES, format_entry, is_method_outside_help
-from ..core.project_manager import PROJECT_GONE, ProjectManager, ReindexInProgressError
+from ..core.project_manager import (PROJECT_GONE, ProjectManager,
+                                     ReindexInProgressError, REGISTRY_WRITE_BLOCKED_TEXT)
 from ..core.search import format_search_results, format_object_details
 from . import semantic_search
+
+
+def _write_blocked(pm: ProjectManager) -> str | None:
+    """R1/R3/R6: единый текст отказа записи — isError с тем же текстом, что и
+    409 в Web UI. None — этот экземпляр владеет каталогом, реестр читается и
+    структурно цел, запись разрешена. Проверка — одна точка в ядре
+    (ProjectManager.registry_write_blocked_reason): пропавший или битый
+    projects.json отклоняет и запись словаря, которая сам реестр не трогает."""
+    reason = pm.registry_write_blocked_reason()
+    if reason:
+        return f'Error: {reason}'
+    return None
+
+
+# Инструменты MCP, которые пишут в реестр или индекс: для них R1/R6
+# проверяется до любого открытия БД (execute_tool), иначе read_lease
+# создавал бы index.db ещё до отказа.
+_MCP_WRITE_TOOLS = frozenset({'reindex', 'remove_source', 'add_glossary_term',
+                              'remove_glossary_term'})
 
 
 # ============================================
@@ -435,6 +455,13 @@ def execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
     project_id, error = _resolve_project_id(pm, args)
     if error:
         return error
+    # R1/R6: операции записи отклоняются до любого открытия БД — read_lease
+    # ниже открыл бы (и создал) index.db ещё до проверки права записи, и
+    # отклонённый reindex оставлял бы на диске пустой индекс.
+    if tool in _MCP_WRITE_TOOLS and (tool != 'remove_source' or bool(args.get('confirm'))):
+        blocked = _write_blocked(pm)
+        if blocked:
+            return blocked
     with pm.read_lease(project_id):
         return _execute_tool_capped(pm, tool, args, capped, requested)
 
@@ -664,12 +691,17 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
             # the MCP call. Poll get_index_status for progress/completion.
             # Проверка до старта: иначе фоновый reindex() упал бы с KeyError уже
             # после ответа «started» и оставил бы проекту status='error'.
+            blocked = _write_blocked(pm)
+            if blocked:
+                return blocked
             if source_id:
                 error = _unknown_source_error(pm, project_id, source_id)
                 if error:
                     return error
             result = pm.reindex_async(project_id, source_id=source_id)
             if result['status'] == 'error':
+                if result.get('error') == REGISTRY_WRITE_BLOCKED_TEXT:
+                    return f'Error: {REGISTRY_WRITE_BLOCKED_TEXT}'
                 return f"Error: не удалось начать переиндексацию '{project_id}': {result['error']}"
             if result['status'] == 'already_running':
                 return (
@@ -682,6 +714,9 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
             )
 
         case 'add_glossary_term':
+            blocked = _write_blocked(pm)
+            if blocked:
+                return blocked
             from ..core.glossary import split_terms
             target = (args.get('target') or '').strip()
             terms = split_terms(args.get('terms') or '')
@@ -710,6 +745,9 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
             return f"{text}\n{_page_trailer(len(shown), offset, limit, offset + limit < len(entries))}"
 
         case 'remove_glossary_term':
+            blocked = _write_blocked(pm)
+            if blocked:
+                return blocked
             entry_id = (args.get('entry_id') or '').strip()
             entry = engine.glossary.remove(entry_id) if entry_id else None
             if entry is None:
@@ -1025,7 +1063,8 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
             try:
                 page, more, counts, modules = check_calls(
                     engine, index, mode, source_id, limit, offset, levels, project_id, revision,
-                    project_pin=pm.project_pin)
+                    project_pin=pm.project_pin,
+                    protected_roots=pm.platform_report_roots(project_id))
             except ReportUnavailable as e:
                 return str(e)
             except (FileNotFoundError, sqlite3.OperationalError):

@@ -64,6 +64,12 @@ async def glossary_save(
     примечание заменяются, а не дописываются, как у агента."""
     _project(project_id)
     pm = get_pm()
+    # R1/R3/R6: пропавший, нечитаемый или занятый реестр — тот же 409,
+    # что у остальных маршрутов записи. Проверки только registry_readonly
+    # не хватало: термин сохранялся, пока каталог ещё числился за процессом.
+    blocked = pm.registry_write_blocked_reason()
+    if blocked:
+        raise HTTPException(409, blocked)
 
     def save():
         resolved = pm.get_search(project_id).resolve_glossary_target(target)
@@ -88,7 +94,11 @@ async def glossary_save(
 @router.post("/api/projects/{project_id}/glossary/{entry_id}/delete")
 def glossary_delete(project_id: str, entry_id: str):
     _project(project_id)
-    get_pm().get_glossary(project_id).remove(entry_id)
+    pm = get_pm()
+    blocked = pm.registry_write_blocked_reason()
+    if blocked:
+        raise HTTPException(409, blocked)
+    pm.get_glossary(project_id).remove(entry_id)
     return RedirectResponse(f"/projects/{project_id}/glossary", status_code=303)
 
 

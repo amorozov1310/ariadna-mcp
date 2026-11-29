@@ -1,0 +1,758 @@
+"""
+Протокол записи реестра (docs/adr/0004-registry-write-protocol.md).
+
+R1: единственный писатель на каталог data/ — межпроцессный замок на всё время
+жизни процесса; второй процесс — только чтение (одна строка в лог, атрибут
+менеджера, баннер Web UI, отказ записи, файл реестра не меняется). R2: кэш —
+записанный снимок. R3: файл реестра не читается — запись отклоняется, файл не
+пересоздаётся, кэш не обнуляется. R5: порядок замков «реестр → файловый».
+R6: один код 409 и один текст отказа на всех маршрутах записи Web UI и MCP.
+R7: сбой записи — кэш откатывается. R10: копия индекса публикуется только при
+совпадении размера с источником. R11: ожидание фоновых отчётных записей
+при удалении и фоновых потоков при закрытии ограничено.
+"""
+
+import json
+import multiprocessing
+import os
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from src.core import platform_check
+from src.core.project_manager import (ProjectManager, RegistryWriteBlocked,
+                                      REGISTRY_WRITE_BLOCKED_TEXT)
+from src.mcp_server.tools import execute_tool
+
+FIXTURES = Path(__file__).parent / 'fixtures'
+
+
+# ─────────────────────────────── R1: владение ──────────────────────────────
+
+def _child_probe(data_dir, result):
+    """Второй процесс на том же data_dir: только чтение, записи отклоняются."""
+    pm = ProjectManager(data_dir)
+    state = {'readonly': pm.registry_readonly,
+             'reads': sorted(p.id for p in pm.list_projects())}
+    try:
+        pm.create_project('intruder', 'intruder')
+        state['write'] = 'ok'
+    except RegistryWriteBlocked:
+        state['write'] = 'blocked'
+    except Exception as exc:                    # pragma: no cover
+        state['write'] = type(exc).__name__
+    finally:
+        pm.close_all()
+    result.put(state)
+
+
+def _child_writer(data_dir, result):
+    """Процесс, запущенный после освобождения владения: пишет штатно."""
+    pm = ProjectManager(data_dir)
+    state = {'readonly': pm.registry_readonly}
+    try:
+        pm.create_project('second', 'second')
+        state['write'] = 'ok'
+    except Exception as exc:                    # pragma: no cover
+        state['write'] = type(exc).__name__
+    finally:
+        pm.close_all()
+    result.put(state)
+
+
+def _run_child(target, data_dir, timeout=30):
+    context = multiprocessing.get_context('spawn')
+    result = context.Queue()
+    child = context.Process(target=target, args=(str(data_dir), result))
+    child.start()
+    child.join(timeout)
+    if child.is_alive():                        # pragma: no cover
+        child.terminate()
+        child.join(5)
+        pytest.fail('дочерний процесс завис')
+    assert child.exitcode == 0, child.exitcode
+    return result.get(timeout=5)
+
+
+def test_second_process_is_readonly_and_registry_unchanged(tmp_path):
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('base', 'base')
+    before = pm.registry_path.read_bytes()
+
+    state = _run_child(_child_probe, tmp_path)
+    assert state['readonly'] is True
+    assert state['reads'] == ['base']           # чтение работает
+    assert state['write'] == 'blocked'          # запись отклонена
+    # Файл реестра побайтово не изменился.
+    assert pm.registry_path.read_bytes() == before
+    assert [p.id for p in pm.list_projects()] == ['base']
+    pm.close_all()
+
+
+def test_second_process_writes_after_ownership_released(tmp_path):
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('base', 'base')
+    pm.close_all()                              # владение освобождено
+
+    state = _run_child(_child_writer, tmp_path)
+    assert state['readonly'] is False
+    assert state['write'] == 'ok'
+    fresh = ProjectManager(str(tmp_path))
+    try:
+        assert sorted(p.id for p in fresh.list_projects()) == ['base', 'second']
+    finally:
+        fresh.close_all()
+
+
+def test_second_manager_in_same_process_shares_lock(tmp_path):
+    """Несколько ProjectManager одного процесса — один владелец: второй
+    менеджер не уходит в режим только чтения."""
+    pm1 = ProjectManager(str(tmp_path))
+    pm2 = ProjectManager(str(tmp_path))
+    try:
+        assert pm2.registry_readonly is False
+        pm1.create_project('p1', 'p1')
+        pm2.create_project('p2', 'p2')
+        assert sorted(p.id for p in pm1.list_projects()) == ['p1', 'p2']
+    finally:
+        pm1.close_all()
+        pm2.close_all()
+
+
+def test_mcp_reindex_on_readonly_creates_no_index(tmp_path):
+    """R1/R6: отклонённый reindex процесса-читателя не должен создавать
+    index.db — проверка права записи идёт до любого открытия БД."""
+    pm = _readonly_pm_with_project(tmp_path)
+    index_path = tmp_path / 'projects' / 'p' / 'index.db'
+    assert not index_path.exists()
+    text = execute_tool(pm, 'reindex', {'project_id': 'p'})
+    assert text == f'Error: {REGISTRY_WRITE_BLOCKED_TEXT}'
+    assert not index_path.exists(), 'отклонённый reindex создал index.db'
+    pm.close_all()
+
+
+def test_readonly_startup_logs_single_message(tmp_path, monkeypatch, caplog):
+    """R1: переход в режим только чтения пишется в лог один раз, с причиной."""
+    import logging
+
+    if os.name == 'nt':
+        import msvcrt
+
+        def always_busy(fd, operation, length):
+            raise OSError(13, 'lock conflict')
+
+        monkeypatch.setattr(msvcrt, 'locking', always_busy)
+    else:
+        import fcntl
+
+        def always_busy(fd, operation):
+            raise BlockingIOError('lock conflict')
+
+        monkeypatch.setattr(fcntl, 'flock', always_busy)
+
+    with caplog.at_level(logging.ERROR, logger='ariadna'):
+        pm = ProjectManager(str(tmp_path))
+    lines = [r.getMessage() for r in caplog.records
+             if REGISTRY_WRITE_BLOCKED_TEXT in (r.getMessage() or '')]
+    assert len(lines) == 1, lines
+    pm.close_all()
+
+
+# ────────────────────── R2: кэш равен записанному снимку ────────────────────
+
+def test_save_registry_cache_matches_written_snapshot(tmp_path):
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('a', 'A')
+    pm.create_project('b', 'B')
+    # «Внешний» писатель изменил запись b на диске, пока кэш держит старую.
+    disk = json.loads(pm.registry_path.read_text(encoding='utf-8'))
+    disk['projects']['b']['name'] = 'B-external'
+    pm._write_registry_file(disk)
+    st = pm.registry_path.stat()
+    pm._registry_sig = (st.st_mtime_ns, st.st_size)   # кэш считается свежим
+
+    project = pm.update_project('a', name='A2')
+
+    # Кэш построен из записанного снимка: чужая правка b видна, своя — на месте.
+    assert pm._registry['a'].name == 'A2'
+    assert pm._registry['b'].name == 'B-external'
+    # Собственная запись не пересоздаёт объект без необходимости.
+    assert pm.get_project('a') is project
+    assert pm.get_project('b').name == 'B-external'
+    pm.close_all()
+
+
+def test_update_project_keeps_fields_written_by_other_manager(tmp_path):
+    """R2: при совпавших сигнатурах переименование одним менеджером не
+    откатывает description, записанный другим менеджером того же процесса, —
+    на диск попадают только поля этой операции."""
+    pm = ProjectManager(str(tmp_path))
+    other = ProjectManager(str(tmp_path))
+    try:
+        pm.create_project('p', 'P')
+        pm.update_project('p', description='old')
+        ts = pm.registry_path.stat()
+        other.update_project('p', description='new')
+        # Совпавшая сигнатура: кэш pm выглядит свежим, хотя файл менял other.
+        os.utime(pm.registry_path, ns=(ts.st_atime_ns, ts.st_mtime_ns))
+        assert pm._registry_signature() == pm._registry_sig
+        assert json.loads(pm.registry_path.read_bytes())['projects']['p']['description'] == 'new'
+
+        pm.update_project('p', name='P2')
+        saved = json.loads(pm.registry_path.read_bytes())['projects']['p']
+        assert saved['name'] == 'P2'
+        assert saved['description'] == 'new'
+    finally:
+        pm.close_all()
+        other.close_all()
+
+
+def test_update_project_does_not_publish_foreign_status(tmp_path, monkeypatch):
+    """R2: переиндексация выставила status='indexing' в памяти, но её запись
+    упала — параллельное переименование не публикует чужой неподтверждённый
+    статус."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    start, resume = threading.Event(), threading.Event()
+    results = []
+
+    def failed_status_write(*_args):
+        start.set()
+        assert resume.wait(6)
+        raise OSError('injected status publication failure')
+
+    monkeypatch.setattr(pm, '_save_project_to_disk', failed_status_write)
+    thread = threading.Thread(target=lambda: results.append(pm.reindex_async('p')), daemon=True)
+    thread.start()
+    try:
+        assert start.wait(3)
+        before = json.loads(pm.registry_path.read_bytes())['projects']['p']['status']
+        pm.update_project('p', name='P2')
+        after = json.loads(pm.registry_path.read_bytes())['projects']['p']['status']
+    finally:
+        resume.set()
+        thread.join(6)
+    assert not thread.is_alive()
+    assert results and results[0]['status'] == 'error'
+    assert after == before
+    pm.close_all()
+
+
+# ──────────────── R3: файл не читается — запись отклоняется ─────────────────
+
+def test_write_rejected_when_registry_unreadable(tmp_path, caplog):
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('a', 'a')
+    pm.create_project('b', 'b')
+    registry = tmp_path / 'projects.json'
+    hidden = registry.with_name('projects.json.hidden')
+    os.replace(registry, hidden)
+    before = hidden.read_bytes()
+    try:
+        with pytest.raises(RegistryWriteBlocked):
+            pm.create_project('c', 'c')
+        # Файл не пересоздан из кэша или пустого словаря; кэш не обнулён.
+        assert not registry.exists()
+        assert hidden.read_bytes() == before
+        assert sorted(p.id for p in pm.list_projects()) == ['a', 'b']
+    finally:
+        os.replace(hidden, registry)
+        pm.close_all()
+    assert 'недоступен при записи' in caplog.text
+
+
+@pytest.mark.parametrize('file_state', ['missing', 'invalid'])
+def test_reindex_refuses_when_registry_unreadable(tmp_path, file_state):
+    """R3: переиндексация (запись статуса) при пропавшем или повреждённом
+    известном реестре отклоняется; файл из памяти не публикуется и не
+    пересоздаётся."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    registry = pm.registry_path
+    if file_state == 'missing':
+        registry.rename(registry.with_suffix('.held'))
+    else:
+        registry.write_bytes(b'{broken')
+    try:
+        with pytest.raises(RegistryWriteBlocked):
+            pm.reindex('p')
+        if file_state == 'missing':
+            assert not registry.exists(), 'реестр пересоздан из памяти'
+        else:
+            assert registry.read_bytes() == b'{broken', 'повреждённый реестр перезаписан'
+        # Кэш не обнулён: чтение отдаёт прежний проект.
+        assert [p.id for p in pm.list_projects()] == ['p']
+    finally:
+        pm.close_all()
+
+
+# ──────────────── R5: порядок замков «реестр → файловый» ────────────────────
+
+def test_lock_order_is_registry_before_process_lock(tmp_path):
+    """Каждый вход в _registry_process_lock происходит под _registry_lock:
+    обратный порядок давал взаимоблокировку ABBA (спурный TimeoutError)."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p1', 'p1')
+    violations = []
+
+    @contextmanager
+    def checked():
+        if not pm._registry_lock()._is_owned():
+            violations.append('файловый замок взят без реестрового')
+        yield
+
+    pm._registry_process_lock = checked
+    pm.create_project('p2', 'p2')
+    pm.update_project('p1', name='Переименован')
+    project = pm.get_project('p1')
+    project.status = 'ready'
+    pm._save_project_to_disk('p1', project)
+    pm.delete_project('p2')
+    assert not violations, violations
+    pm.close_all()
+
+
+def test_parallel_update_project_and_update_source_without_timeout(tmp_path):
+    """ABBA-регрессия: update_project (реестр → файловый) и update_source
+    (реестр → файловый) в параллель не должны давать TimeoutError."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'p')
+    pm.add_source('p', 'main', 'Main')
+    errors = []
+
+    def project_writer():
+        try:
+            for i in range(25):
+                pm.update_project('p', description=f'описание {i}')
+        except Exception as exc:                # pragma: no cover
+            errors.append(exc)
+
+    def source_writer():
+        try:
+            for i in range(25):
+                pm.update_source('p', 'main', label=f'Main {i}')
+        except Exception as exc:                # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=target) for target in (project_writer, source_writer)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15)
+    assert not any(thread.is_alive() for thread in threads)
+    assert not errors, errors
+    pm.close_all()
+
+
+def test_update_source_takes_registry_lock_before_source_file_lock(tmp_path, monkeypatch):
+    """R5: update_source входит в файловый замок транзакции источника, уже
+    держа реестровый замок — порядок «реестр → файловый» без исключений."""
+    from src.core import source_delta
+
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    pm.add_source('p', 'main', 'Main')
+    registry_lock = pm._registry_lock()
+    events = []
+    real_transaction = source_delta.transaction_lock
+
+    @contextmanager
+    def observe(workspace, *args, **kwargs):
+        with real_transaction(workspace, *args, **kwargs):
+            events.append(registry_lock._is_owned())
+            yield
+
+    monkeypatch.setattr(source_delta, 'transaction_lock', observe)
+    pm.update_source('p', 'main', label='New Label')
+    assert events and all(events), f'файловый замок взят без реестрового: {events}'
+    pm.close_all()
+
+
+# ─────────── R6: единый 409 и один текст на всех маршрутах записи ───────────
+
+def _readonly_pm_with_project(tmp_path):
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'p')
+    pm.add_source('p', 'main', 'Main')
+    pm.registry_readonly = True
+    pm.registry_readonly_reason = REGISTRY_WRITE_BLOCKED_TEXT
+    return pm
+
+
+def test_same_409_text_on_all_write_routes(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from src.web import app as app_module
+
+    pm = _readonly_pm_with_project(tmp_path)
+    monkeypatch.setattr(app_module, '_pm', pm)
+    client = TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'})
+
+    requests = [
+        ('post', '/api/projects', {'project_id': 'new', 'name': 'New'}),
+        ('post', '/api/projects/p/update', {'name': 'Другое'}),
+        ('post', '/api/projects/p/sources', {'source_id': 'ext', 'label': 'Ext'}),
+        ('post', '/api/projects/p/sources/main/update', {}),
+        ('post', '/api/projects/p/sources/main/delete', {}),
+        ('post', '/api/projects/p/reindex', {}),
+        ('delete', '/api/projects/p', None),
+        ('post', '/api/projects/p/base', {'base_project': ''}),
+        ('post', '/api/projects/p/comparison', {'base_project': ''}),
+        ('post', '/api/projects/p/glossary', {'target': 'Справочник.X', 'terms': 'икс'}),
+        ('post', '/api/projects/p/glossary/no-such/delete', {}),
+    ]
+    for method, url, data in requests:
+        if data is None:
+            response = getattr(client, method)(url)
+        else:
+            response = getattr(client, method)(url, data=data)
+        assert response.status_code == 409, f'{method} {url} -> {response.status_code}'
+        assert response.json()['detail'] == REGISTRY_WRITE_BLOCKED_TEXT, f'{method} {url}'
+
+    # Тот же текст — в MCP (isError), включая reindex и словарь.
+    for tool, args in [
+        ('remove_source', {'project_id': 'p', 'source_id': 'main', 'confirm': True}),
+        ('reindex', {'project_id': 'p'}),
+        ('add_glossary_term', {'project_id': 'p', 'target': 'Справочник.X', 'terms': 'икс'}),
+    ]:
+        text = execute_tool(pm, tool, args)
+        assert text == f'Error: {REGISTRY_WRITE_BLOCKED_TEXT}', (tool, text)
+    pm.close_all()
+
+
+def test_readonly_banner_shown_in_web_ui(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from src.web import app as app_module
+
+    pm = _readonly_pm_with_project(tmp_path)
+    monkeypatch.setattr(app_module, '_pm', pm)
+    client = TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'})
+    response = client.get('/')
+    assert response.status_code == 200
+    assert 'Только чтение' in response.text
+    pm.close_all()
+
+
+# ──────────────── R7: сбой записи — кэш откатывается ────────────────────────
+
+def test_update_source_rolls_back_cache_on_save_failure(tmp_path, monkeypatch):
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'p')
+    pm.add_source('p', 'main', 'Main')
+
+    def fail_write(_data):
+        raise PermissionError('injected registry write failure')
+
+    monkeypatch.setattr(pm, '_write_registry_file', fail_write)
+    with pytest.raises(PermissionError, match='injected'):
+        pm.update_source('p', 'main', label='Новое имя')
+    # Правки в памяти откатились: кэш остался сверенным с диском.
+    assert pm.get_project('p').sources[0].label == 'Main'
+    saved = json.loads(pm.registry_path.read_text(encoding='utf-8'))
+    assert saved['projects']['p']['sources'][0]['label'] == 'Main'
+    pm.close_all()
+
+
+def test_failed_add_source_reverts_cache_and_temp(tmp_path, monkeypatch):
+    """R7: при сбое os.replace во время add_source байты реестра прежние,
+    кэш откатывается к записанному состоянию, временный файл не остаётся."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    registry = pm.registry_path
+    before = registry.read_bytes()
+    real_replace = os.replace
+
+    def fail_publication(src, dst):
+        if Path(dst) == registry:
+            raise OSError('injected publication failure')
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, 'replace', fail_publication)
+        with pytest.raises(OSError, match='injected'):
+            pm.add_source('p', 's', 'Source')
+    assert registry.read_bytes() == before
+    assert [s.id for s in pm.get_project('p').sources] == []
+    assert not list(registry.parent.glob('projects.json.*.tmp'))
+    pm.close_all()
+
+
+# ─────────── R11: ожидание фоновых отчётных записей ограничено ──────────────
+
+def test_delete_waits_bounded_for_report_jobs(tmp_path, monkeypatch):
+    import src.core.project_manager as pm_module
+
+    monkeypatch.setattr(pm_module, '_REPORT_JOBS_WAIT_SEC', 0.2)
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'p')
+    db = pm.get_db('p')
+    stop = threading.Event()
+
+    def stuck():
+        while not stop.is_set():
+            time.sleep(0.01)
+
+    job = threading.Thread(target=stuck, daemon=True, name='stuck-report')
+    job.start()
+    platform_check._REPORT_JOBS[(db, 'stuck-test')] = job
+    try:
+        started = time.monotonic()
+        with pytest.raises(RegistryWriteBlocked):
+            pm.delete_project('p')
+        assert time.monotonic() - started < 5
+    finally:
+        platform_check._REPORT_JOBS.pop((db, 'stuck-test'), None)
+        stop.set()
+        job.join(3)
+        pm.close_all()
+
+
+# ─────────────── R10: копия готова только при совпадении размера ────────────
+
+def test_silent_short_index_copy_not_migrated(tmp_path, monkeypatch):
+    """R10: перенос индекса считается успешным только при совпадении размера
+    копии с источником; оборванная копия удаляется, проект не попадает в
+    список перенесённых."""
+    import sqlite3
+
+    import src.core.project_manager as pm_module
+
+    data, indexes = tmp_path / 'data', tmp_path / 'index'
+    pm = ProjectManager(str(data))
+    pm.create_project('p', 'P')
+    old = pm._index_path('p')
+    with sqlite3.connect(str(old)) as db:
+        db.execute('create table probe(x)')
+        db.commit()
+
+    def short_copy(src, dst):
+        Path(dst).write_bytes(Path(src).read_bytes()[:4])
+
+    monkeypatch.setattr(pm_module, '_copy_sqlite', short_copy)
+    migrating = ProjectManager(str(data), index_dir=str(indexes))
+    try:
+        result = migrating.migrate_index_dir()
+        new = migrating._index_path('p')
+        assert 'p' not in result
+        assert not new.exists(), 'оборванная копия опубликована как индекс'
+    finally:
+        migrating.close_all()
+        pm.close_all()
+
+
+# ─────────── R11: ожидание фоновых потоков при закрытии ограничено ──────────
+
+def test_close_all_bounds_worker_join(tmp_path):
+    """R11: close_all ждёт рабочие потоки отчётов с ограниченным таймаутом —
+    join(timeout=…) с числовым пределом, а не вечное ожидание."""
+    pm = ProjectManager(str(tmp_path))
+    observed, release = threading.Event(), threading.Event()
+    arguments = []
+
+    class Worker(threading.Thread):
+        def join(self, timeout=None):
+            arguments.append(timeout)
+            observed.set()
+            return super().join(timeout)
+
+    worker = Worker(target=release.wait, name='report-worker', daemon=True)
+    worker.start()
+    pm._platform_workers.add(worker)
+    closer = threading.Thread(target=pm.close_all, daemon=True)
+    closer.start()
+    try:
+        assert observed.wait(3)
+        closer.join(0.25)
+        blocked = closer.is_alive()
+    finally:
+        release.set()
+        closer.join(5)
+        pm._platform_workers.discard(worker)
+    assert arguments and all(timeout is not None for timeout in arguments), arguments
+    assert blocked, 'close_all не ждал рабочий поток'
+    assert not closer.is_alive()
+
+
+# ─────────── БЛ-5 / С-1 / fork: свойства прежних тестов ─────────────────────
+# Адаптация тестов посерийной блокировки к модели владения (R1): дедлайн
+# ожидания, неблокирование event loop, закрытие дескриптора при падении
+# unlock и непередача владения дочернему процессу после fork().
+
+def test_lifetime_lock_wait_has_deadline(tmp_path, monkeypatch):
+    """Занятый .projects.lock: старт отдаёт режим только чтения не позже
+    ограниченного ожидания (БЛ-5), а не ждёт вечно."""
+    import src.core.project_manager as pm_module
+
+    if os.name == 'nt':
+        import msvcrt
+
+        def always_busy(fd, operation, length):
+            raise OSError(13, 'lock conflict')
+
+        monkeypatch.setattr(msvcrt, 'locking', always_busy)
+    else:
+        import fcntl
+
+        def always_busy(fd, operation):
+            raise BlockingIOError('lock conflict')
+
+        monkeypatch.setattr(fcntl, 'flock', always_busy)
+
+    started = time.monotonic()
+    pm = ProjectManager(str(tmp_path))
+    elapsed = time.monotonic() - started
+    assert pm.registry_readonly is True
+    assert elapsed >= pm_module._REGISTRY_LOCK_TIMEOUT_SEC - 0.1
+    assert elapsed < 3.5
+    # Чтение работает, запись отклоняется.
+    assert pm.list_projects() == []
+    with pytest.raises(RegistryWriteBlocked):
+        pm.create_project('blocked', 'Blocked')
+    pm.close_all()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='fork отсутствует в Windows')
+def test_fork_does_not_inherit_registry_lock_ownership(tmp_path):
+    """Дочерний процесс после fork() не считает себя владельцем каталога
+    данных: унаследованная запись владения не передаётся, замок остаётся за
+    родителем, ребёнок — только чтение."""
+    context = multiprocessing.get_context('fork')
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('base', 'base')
+    result = context.Queue()
+    child = context.Process(target=_fork_lock_probe, args=(str(tmp_path), result))
+    child.start()
+    child.join(10)
+    if child.is_alive():                        # pragma: no cover
+        child.terminate()
+        child.join(2)
+        pytest.fail('дочерний процесс завис')
+    try:
+        assert child.exitcode == 0
+        state = result.get(timeout=2)
+        assert state['readonly'] is True
+        assert state['write'] == 'blocked'
+        # Родитель по-прежнему владеет каталогом и пишет штатно.
+        pm.create_project('after-fork', 'after-fork')
+        assert sorted(p.id for p in pm.list_projects()) == ['after-fork', 'base']
+    finally:
+        pm.close_all()
+
+
+def _fork_lock_probe(data_dir, result):
+    pm = ProjectManager(data_dir)
+    state = {'readonly': pm.registry_readonly}
+    try:
+        pm.create_project('child', 'child')
+        state['write'] = 'ok'
+    except RegistryWriteBlocked:
+        state['write'] = 'blocked'
+    except Exception as exc:                    # pragma: no cover
+        state['write'] = type(exc).__name__
+    finally:
+        pm.close_all()
+    result.put(state)
+
+
+def test_lifetime_lock_closes_handle_when_unlock_fails(tmp_path, monkeypatch):
+    """Дескриптор замка закрывается и при падении unlock (close в finally) —
+    иначе каталог данных оставался бы занятым навсегда."""
+    opened = []
+    if os.name == 'nt':
+        import msvcrt
+        original_osfhandle = msvcrt.open_osfhandle
+
+        def capture(raw, flags):
+            fd = original_osfhandle(raw, flags)
+            opened.append(fd)
+            return fd
+
+        monkeypatch.setattr(msvcrt, 'open_osfhandle', capture)
+        original_lock = msvcrt.locking
+
+        def fail_unlock(fd, operation, length):
+            if operation == msvcrt.LK_UNLCK:
+                raise OSError('injected unlock failure')
+            return original_lock(fd, operation, length)
+
+        monkeypatch.setattr(msvcrt, 'locking', fail_unlock)
+    else:
+        import fcntl
+        original_open = Path.open
+
+        def capture(path, *args, **kwargs):
+            handle = original_open(path, *args, **kwargs)
+            if path.name == '.projects.lock':
+                opened.append(handle)
+            return handle
+
+        monkeypatch.setattr(Path, 'open', capture)
+        original_lock = fcntl.flock
+
+        def fail_unlock(fd, operation):
+            if operation & fcntl.LOCK_UN:
+                raise OSError('injected unlock failure')
+            return original_lock(fd, operation)
+
+        monkeypatch.setattr(fcntl, 'flock', fail_unlock)
+
+    pm = ProjectManager(str(tmp_path))
+    pm.close_all()                              # unlock падает — дескриптор всё равно закрыт
+    assert opened
+    if os.name == 'nt':
+        with pytest.raises(OSError):
+            os.fstat(opened[0])
+    else:
+        assert opened[0].closed
+
+
+def test_project_create_does_not_block_async_event_loop(tmp_path, monkeypatch):
+    """С-1: синхронный create_project уходит в пул потоков (run_in_threadpool):
+    пока он ждёт блокировку реестра, event loop продолжает работать."""
+    import asyncio
+
+    from src.web import routes_projects
+
+    pm = ProjectManager(str(tmp_path))
+    monkeypatch.setattr(routes_projects, 'get_pm', lambda: pm)
+    entered, release = threading.Event(), threading.Event()
+
+    def owner():
+        with pm._registry_lock():
+            entered.set()
+            release.wait(0.3)
+
+    owner_thread = threading.Thread(target=owner)
+    owner_thread.start()
+    try:
+        assert entered.wait(2)
+
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            timer_fired = []
+
+            async def timer():
+                await asyncio.sleep(0.02)
+                timer_fired.append(loop.time())
+
+            started = loop.time()
+            await asyncio.gather(
+                routes_projects.project_create(project_id='from-web', name='From web', description=''),
+                timer(),
+            )
+            return loop.time() - started, timer_fired, started
+
+        elapsed, timer_fired, started = asyncio.run(scenario())
+        assert timer_fired and timer_fired[0] - started < 0.15
+        assert elapsed < 1
+        assert [p.id for p in pm.list_projects()] == ['from-web']
+    finally:
+        release.set()
+        owner_thread.join(3)
+        pm.close_all()
