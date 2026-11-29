@@ -474,8 +474,14 @@ def test_due_last_used_write_serializes_with_multiprocess_revoke(tmp_path):
 
 def test_permission_retry_releases_both_locks_before_sleep(tmp_path, monkeypatch):
     """Пока verify() паузит между попытками чтения после PermissionError,
-    другой поток берёт обе блокировки за миллисекунды — пауза не должна
-    удерживать ни self._lock, ни межпроцессную блокировку."""
+    другой поток берёт обе блокировки сразу — пауза не должна удерживать
+    ни self._lock, ни межпроцессную блокировку.
+
+    Свойство проверяется прямым наблюдением за захватом блокировок, а не
+    замером времени revoke по часам: под нагрузкой раннера в CI этот замер
+    флакал (0.125 с при пороге 0.08 с), хотя блокировок никто не ждал.
+    Порог по часам остаётся только грубой страховкой ниже паузы (0.2 с).
+    """
     import src.auth as auth
 
     store = TokenStore(tmp_path)
@@ -485,7 +491,16 @@ def test_permission_retry_releases_both_locks_before_sleep(tmp_path, monkeypatch
     original_sleep = time.sleep
     read_attempts = 0
     retry_sleep_entered = threading.Event()
+    verifier_sleeping = threading.Event()   # True, пока verify внутри паузы
     verifier_context = threading.local()
+    real_file_lock = auth._TokenFileLock
+    waits = []                              # блокировки, которых дождался писатель
+    acquired = {'внутрипроцессную': 0, 'межпроцессную': 0}
+
+    def is_writer():
+        # verifier_context.active ставится только в потоке verify — значит,
+        # текущий поток писатель (revoke).
+        return not getattr(verifier_context, 'active', False)
 
     def denied_once(path, *args, **kwargs):
         nonlocal read_attempts
@@ -497,15 +512,66 @@ def test_permission_retry_releases_both_locks_before_sleep(tmp_path, monkeypatch
 
     def observed_sleep(delay):
         if getattr(verifier_context, 'active', False):
-            retry_sleep_entered.set()
+            verifier_sleeping.set()
+            try:
+                retry_sleep_entered.set()
+                return original_sleep(delay)
+            finally:
+                verifier_sleeping.clear()
         return original_sleep(delay)
+
+    class ObservedInProcessLock:
+        """Прокси поверх threading.Lock: блокирующий захват сначала делает
+        неблокирующую пробу — если она не удалась, захватывающий ждёт."""
+        def __init__(self, real):
+            self._real = real
+
+        def acquire(self, *args, **kwargs):
+            if args or kwargs:
+                return self._real.acquire(*args, **kwargs)
+            if self._real.acquire(blocking=False):
+                if is_writer():
+                    acquired['внутрипроцессную'] += 1
+                return True
+            if is_writer() and verifier_sleeping.is_set():
+                waits.append('внутрипроцессную (TokenStore._lock)')
+            return self._real.acquire()
+
+        def release(self):
+            self._real.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+            return False
+
+    class ObservedFileLock(real_file_lock):
+        """Межпроцессная блокировка с пробой: неблокирующий захват той же
+        блокировки другим дескриптором показывает, занята ли она, — без
+        замера времени."""
+        def acquire(self):
+            if self._wait and is_writer():
+                probe = real_file_lock(self._path, wait=False)
+                try:
+                    probe.acquire()
+                    probe.release()
+                    acquired['межпроцессную'] += 1
+                except TimeoutError:
+                    if verifier_sleeping.is_set():
+                        waits.append('межпроцессную (tokens.json.lock)')
+            super().acquire()
 
     monkeypatch.setattr(Path, 'read_bytes', denied_once)
     monkeypatch.setattr(auth.time, 'sleep', observed_sleep)
-    # Длинная пауза и просторный бюджет: если блокировки удерживаются во время
-    # сна, писатель ждёт не менее 0.2 с — предел в 0.08 с это поймает.
+    # Длинная пауза: если блокировки удерживаются во время сна, писатель
+    # ждёт не меньше неё — и наблюдение, и грубый порог это поймают.
     monkeypatch.setattr(auth, '_TOKEN_READ_RETRY_DELAY_SEC', 0.2)
     monkeypatch.setattr(auth, '_TOKEN_READ_RETRY_BUDGET_SEC', 0.5, raising=False)
+    monkeypatch.setattr(store, '_lock', ObservedInProcessLock(store._lock))
+    monkeypatch.setattr(auth, '_TokenFileLock', ObservedFileLock)
 
     def verify():
         verifier_context.active = True
@@ -517,7 +583,17 @@ def test_permission_retry_releases_both_locks_before_sleep(tmp_path, monkeypatch
         started = time.monotonic()
         store.revoke(info.id)
         writer_elapsed = time.monotonic() - started
-        assert writer_elapsed < 0.08, f'писатель ждал {writer_elapsed:.3f} с во время паузы verify'
+        # Прямое наблюдение: пока verify паузит, писатель обязан взять обе
+        # блокировки с первого раза, не дожидаясь чужого захвата.
+        assert not waits, ('писатель (revoke) ждал блокировки во время паузы verify: '
+                           + '; '.join(waits))
+        assert all(acquired[name] >= 1 for name in acquired), (
+            f'писатель должен взять обе блокировки без ожидания, а захвачено: {acquired}')
+        # Грубая страховка по часам: пауза — 0.2 с, поэтому писатель, которому
+        # пришлось ждать, потратил бы не меньше паузы; порог 0.15 с заведомо
+        # ниже неё, но на порядок выше миллисекунд обычного revoke — под
+        # нагрузкой раннера он не флакает в отличие от прежнего 0.08 с.
+        assert writer_elapsed < 0.15, f'писатель ждал {writer_elapsed:.3f} с во время паузы verify'
         assert future.result(timeout=2) is None
     assert read_attempts >= 2
     assert json.loads((tmp_path / 'tokens.json').read_text(encoding='utf-8')) == []
