@@ -455,16 +455,19 @@ def execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
     # иначе вытеснение между запросами закрывает читателя посреди операции.
     if tool in ('list_projects', 'platform_help'):
         return _execute_tool_capped(pm, tool, args, capped, requested)
-    project_id, error = _resolve_project_id(pm, args)
-    if error:
-        return error
-    # R1/R6: операции записи отклоняются до любого открытия БД — read_lease
-    # ниже открыл бы (и создал) index.db ещё до проверки права записи, и
-    # отклонённый reindex оставлял бы на диске пустой индекс.
+    # R1/R3/R4/R6: операции записи отклоняются до проверки проекта и до
+    # любого открытия БД — read_lease ниже открыл бы (и создал) index.db
+    # ещё до проверки права записи, и отклонённый reindex оставлял бы на
+    # диске пустой индекс. Проверка идёт до разрешения проекта: при
+    # повреждённом реестре без валидного состояния отказ записи — тот же
+    # единый текст, а не «project not found».
     if tool in _MCP_WRITE_TOOLS and (tool != 'remove_source' or bool(args.get('confirm'))):
         blocked = _write_blocked(pm)
         if blocked:
             return blocked
+    project_id, error = _resolve_project_id(pm, args)
+    if error:
+        return error
     with pm.read_lease(project_id):
         return _execute_tool_capped(pm, tool, args, capped, requested)
 
