@@ -7,8 +7,9 @@ R1: единственный писатель на каталог data/ — ме
 записанный снимок. R3: файл реестра не читается — запись отклоняется, файл не
 пересоздаётся, кэш не обнуляется. R5: порядок замков «реестр → файловый».
 R6: один код 409 и один текст отказа на всех маршрутах записи Web UI и MCP.
-R7: сбой записи — кэш откатывается. R11: ожидание фоновых отчётных записей
-при удалении ограничено.
+R7: сбой записи — кэш откатывается. R10: копия индекса публикуется только при
+совпадении размера с источником. R11: ожидание фоновых отчётных записей
+при удалении и фоновых потоков при закрытии ограничено.
 """
 
 import json
@@ -350,6 +351,30 @@ def test_parallel_update_project_and_update_source_without_timeout(tmp_path):
     pm.close_all()
 
 
+def test_update_source_takes_registry_lock_before_source_file_lock(tmp_path, monkeypatch):
+    """R5: update_source входит в файловый замок транзакции источника, уже
+    держа реестровый замок — порядок «реестр → файловый» без исключений."""
+    from src.core import source_delta
+
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    pm.add_source('p', 'main', 'Main')
+    registry_lock = pm._registry_lock()
+    events = []
+    real_transaction = source_delta.transaction_lock
+
+    @contextmanager
+    def observe(workspace, *args, **kwargs):
+        with real_transaction(workspace, *args, **kwargs):
+            events.append(registry_lock._is_owned())
+            yield
+
+    monkeypatch.setattr(source_delta, 'transaction_lock', observe)
+    pm.update_source('p', 'main', label='New Label')
+    assert events and all(events), f'файловый замок взят без реестрового: {events}'
+    pm.close_all()
+
+
 # ─────────── R6: единый 409 и один текст на всех маршрутах записи ───────────
 
 def _readonly_pm_with_project(tmp_path):
@@ -484,6 +509,72 @@ def test_delete_waits_bounded_for_report_jobs(tmp_path, monkeypatch):
         stop.set()
         job.join(3)
         pm.close_all()
+
+
+# ─────────────── R10: копия готова только при совпадении размера ────────────
+
+def test_silent_short_index_copy_not_migrated(tmp_path, monkeypatch):
+    """R10: перенос индекса считается успешным только при совпадении размера
+    копии с источником; оборванная копия удаляется, проект не попадает в
+    список перенесённых."""
+    import sqlite3
+
+    import src.core.project_manager as pm_module
+
+    data, indexes = tmp_path / 'data', tmp_path / 'index'
+    pm = ProjectManager(str(data))
+    pm.create_project('p', 'P')
+    old = pm._index_path('p')
+    with sqlite3.connect(str(old)) as db:
+        db.execute('create table probe(x)')
+        db.commit()
+
+    def short_copy(src, dst):
+        Path(dst).write_bytes(Path(src).read_bytes()[:4])
+
+    monkeypatch.setattr(pm_module, '_copy_sqlite', short_copy)
+    migrating = ProjectManager(str(data), index_dir=str(indexes))
+    try:
+        result = migrating.migrate_index_dir()
+        new = migrating._index_path('p')
+        assert 'p' not in result
+        assert not new.exists(), 'оборванная копия опубликована как индекс'
+    finally:
+        migrating.close_all()
+        pm.close_all()
+
+
+# ─────────── R11: ожидание фоновых потоков при закрытии ограничено ──────────
+
+def test_close_all_bounds_worker_join(tmp_path):
+    """R11: close_all ждёт рабочие потоки отчётов с ограниченным таймаутом —
+    join(timeout=…) с числовым пределом, а не вечное ожидание."""
+    pm = ProjectManager(str(tmp_path))
+    observed, release = threading.Event(), threading.Event()
+    arguments = []
+
+    class Worker(threading.Thread):
+        def join(self, timeout=None):
+            arguments.append(timeout)
+            observed.set()
+            return super().join(timeout)
+
+    worker = Worker(target=release.wait, name='report-worker', daemon=True)
+    worker.start()
+    pm._platform_workers.add(worker)
+    closer = threading.Thread(target=pm.close_all, daemon=True)
+    closer.start()
+    try:
+        assert observed.wait(3)
+        closer.join(0.25)
+        blocked = closer.is_alive()
+    finally:
+        release.set()
+        closer.join(5)
+        pm._platform_workers.discard(worker)
+    assert arguments and all(timeout is not None for timeout in arguments), arguments
+    assert blocked, 'close_all не ждал рабочий поток'
+    assert not closer.is_alive()
 
 
 # ─────────── БЛ-5 / С-1 / fork: свойства прежних тестов ─────────────────────

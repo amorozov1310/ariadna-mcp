@@ -1635,16 +1635,21 @@ class ProjectManager:
         # R1: процесс без владения каталогом data/ отклоняется до файловой работы.
         self._ensure_writable()
         with self._no_reindex(project_id):
-            source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
-            if source is None:
-                raise ValueError(f"Source '{source_id}' not found in project '{project_id}'")
-            workspace = self._source_delta_workspace(project_id, source_id)
-            root = self._source_file_root(project_id, source_id, source)
-            with source_delta.transaction_lock(workspace):
-                if not self._recover_source_delta(project_id, source_id, root, workspace, lock_held=True):
-                    raise source_delta.DeltaError("Не удалось восстановить предыдущую операцию с источником")
-                return self._update_source_unlocked(project_id, source_id, label, source_type,
-                                                    xml_archive, xml_archive_filename)
+            # R5: порядок замков «реестр → файловый» без исключений —
+            # реестровый замок берётся ДО файлового замка транзакции источника
+            # и держится всё время операции. Обратный порядок давал
+            # взаимоблокировку ABBA (реестр ждёт файл, файл ждёт реестр).
+            with self._registry_lock():
+                source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
+                if source is None:
+                    raise ValueError(f"Source '{source_id}' not found in project '{project_id}'")
+                workspace = self._source_delta_workspace(project_id, source_id)
+                root = self._source_file_root(project_id, source_id, source)
+                with source_delta.transaction_lock(workspace):
+                    if not self._recover_source_delta(project_id, source_id, root, workspace, lock_held=True):
+                        raise source_delta.DeltaError("Не удалось восстановить предыдущую операцию с источником")
+                    return self._update_source_unlocked(project_id, source_id, label, source_type,
+                                                        xml_archive, xml_archive_filename)
 
     def _update_source_unlocked(
         self,
@@ -2087,6 +2092,12 @@ class ProjectManager:
                 new.parent.mkdir(parents=True, exist_ok=True)
                 started = time.monotonic()
                 _copy_sqlite(old, tmp)
+                # R10: копия готова только при совпадении размера с источником —
+                # оборванная копия не публикуется как готовый индекс и проект
+                # не попадает в список перенесённых.
+                if tmp.stat().st_size != old.stat().st_size:
+                    raise OSError(f'Неполная копия индекса {old}: {tmp.stat().st_size} '
+                                  f'из {old.stat().st_size} байт')
                 self._retire_project_db(project.id)
                 replace_with_retry(tmp, new)
             except Exception:
@@ -3947,6 +3958,17 @@ class ProjectManager:
     # HELPERS
     # ============================================
 
+    @staticmethod
+    def _join_bounded(threads: list[threading.Thread], timeout: float, what: str) -> None:
+        """Дождаться фоновых потоков с ограничением (R11): по истечении — в
+        лог имя оставшегося потока, закрытие продолжается, а не делает вид,
+        что поток завершён."""
+        for thread in threads:
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                logger.error("Фоновый поток %s (%s) не завершился за %.0f с — закрытие продолжается",
+                             thread.name, what, timeout)
+
     def close_all(self):
         """Close all open database connections."""
         from .platform_check import wait_report_jobs
@@ -3967,24 +3989,22 @@ class ProjectManager:
         # конце они сами запускают прогрев сравнений.
         schema_worker = self._schema_reindex_worker
         if schema_worker is not None:
-            schema_worker.join(timeout=120)
+            self._join_bounded([schema_worker], 120, 'переиндексация схемы')
         with self._base_diff_lock:
             reindexing = list(self._reindexing)
             platform_workers = list(self._platform_workers)
             self._closing_platform_workers = True
         try:
-            for thread in reindexing:
-                thread.join(timeout=120)
+            self._join_bounded(reindexing, 120, 'переиндексация')
             with self._base_diff_lock:
                 warming = list(self._warming.values())
-            for thread in warming:
-                thread.join(timeout=60)
+            self._join_bounded(warming, 60, 'прогрев сравнений')
             with self._base_diff_lock:
                 checks = list(self._checks_warming.values())
-            for thread in checks:
-                thread.join()
-            for thread in platform_workers:
-                thread.join()
+            # R11: ожидание рабочих потоков отчётов ограничено тем же
+            # таймаутом, что и ожидание отчётных записей при удалении.
+            self._join_bounded(checks, _REPORT_JOBS_WAIT_SEC, 'проверки платформы')
+            self._join_bounded(platform_workers, _REPORT_JOBS_WAIT_SEC, 'отчёты платформы')
             # Теперь фоновые операции завершены. Разбудить все get_db,
             # ожидающие открытие; их generation устареет, поэтому
             # они завершатся ошибкой даже после сброса флага shutdown.
@@ -3999,9 +4019,11 @@ class ProjectManager:
                 pool = list(self._db_pool.values())
             # Report workers release project pins through _db_lock, so never
             # join them while holding the pool lock.
-            if not wait_report_jobs(pool, timeout=30):
-                logger.error('Фоновые записи отчётов платформы не завершились за 30 секунд')
-                raise TimeoutError('Фоновые записи отчётов платформы не завершились за 30 секунд')
+            if not wait_report_jobs(pool, timeout=_REPORT_JOBS_WAIT_SEC):
+                logger.error('Фоновые записи отчётов платформы не завершились за %d секунд',
+                             _REPORT_JOBS_WAIT_SEC)
+                raise TimeoutError(f'Фоновые записи отчётов платформы не завершились за '
+                                   f'{_REPORT_JOBS_WAIT_SEC} секунд')
             with self._db_lock:
                 self._db_pool.clear()
                 self._db_overflow.clear()
