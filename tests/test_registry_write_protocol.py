@@ -312,6 +312,62 @@ def _quarantined_pm_with_project(tmp_path):
     return pm
 
 
+def _cold_quarantined_pm(tmp_path):
+    """Менеджер, стартовавший при уже повреждённом реестре (холодный
+    перезапуск): валидного снимка в памяти нет, на диске — битый projects.json
+    и чужой каталог проекта с файлом источника. Записи должны отклоняться до
+    разрешения проекта и до любых действий на диске."""
+    (tmp_path / 'projects.json').write_bytes(b'{broken-cold')
+    keep = tmp_path / 'projects' / 'p' / 'sources' / 'main' / 'keep.txt'
+    keep.parent.mkdir(parents=True, exist_ok=True)
+    keep.write_text('keep\n', encoding='utf-8')
+    return ProjectManager(str(tmp_path))
+
+
+def _broken_registry_pm(tmp_path, state: str):
+    """Менеджер с повреждённым projects.json: 'warm' — валидный снимок в
+    памяти, 'cold' — перезапуск при уже битом файле. Возвращает (pm, байты
+    повреждённого реестра)."""
+    if state == 'warm':
+        return _quarantined_pm_with_project(tmp_path), b'{broken'
+    return _cold_quarantined_pm(tmp_path), b'{broken-cold'
+
+
+def _data_tree(root: Path) -> dict:
+    """Снимок каталога данных: путь файла → (mtime, размер). Отказ записи не
+    должен менять ни одного файла и не создавать новых (в частности,
+    пустого index.db)."""
+    return {str(p.relative_to(root)): (p.stat().st_mtime_ns, p.stat().st_size)
+            for p in root.rglob('*') if p.is_file()}
+
+
+def _fire(client, route):
+    method, url, data = route
+    if data is None:
+        return getattr(client, method)(url)
+    return getattr(client, method)(url, data=data)
+
+
+# Маршруты записи Web UI (реестр и данные проекта): (метод, URL, данные).
+_WRITE_ROUTES = [
+    ('post', '/api/projects', {'project_id': 'new', 'name': 'New'}),
+    ('post', '/api/projects/p/update', {'name': 'Другое'}),
+    ('post', '/api/projects/p/sources', {'source_id': 'ext', 'label': 'Ext'}),
+    ('post', '/api/projects/p/sources/main/update', {}),
+    ('post', '/api/projects/p/sources/main/delete', {}),
+    ('post', '/api/projects/p/reindex', {}),
+    ('delete', '/api/projects/p', None),
+    ('post', '/api/projects/p/delete', {}),
+    ('post', '/api/projects/p/base', {'base_project': ''}),
+    ('post', '/api/projects/p/comparison', {'base_project': ''}),
+    ('post', '/api/projects/p/glossary', {'target': 'Справочник.X', 'terms': 'икс'}),
+    ('post', '/api/projects/p/glossary/no-such/delete', {}),
+    ('post', '/api/projects/p/sources/main/refresh', {}),
+    ('post', '/api/projects/p/sources/main/delta', {}),
+    ('post', '/api/projects/p/playground', None),
+]
+
+
 def test_quarantine_copy_created_once_for_repeated_reads(tmp_path):
     """R4: повреждённый файл копируется в карантин ровно один раз за время
     жизни процесса. Повторные чтения невалидного файла новых копий не
@@ -343,37 +399,30 @@ def test_quarantine_copy_created_once_for_repeated_reads(tmp_path):
         pm.close_all()
 
 
-def test_same_409_text_on_all_write_routes_when_registry_corrupt(tmp_path, monkeypatch):
+@pytest.mark.parametrize('registry_state', ['warm', 'cold'])
+def test_same_409_text_on_all_write_routes_when_registry_corrupt(tmp_path, monkeypatch, registry_state):
     """R4/R6: пока projects.json повреждён, все маршруты записи Web UI и
     инструменты MCP отказывают тем же кодом и текстом, что при занятом
-    .projects.lock; отказ приходит до любых изменений — файл реестра не
-    перезаписывается, файлы проектов не трогаются, карантинная копия одна."""
+    .projects.lock — и на тёплом реестре (валидный снимок в памяти), и на
+    холодном (перезапуск при уже битом файле, кэш пуст): 409 с текстом R6,
+    а не 404 «проект не найден». Отказ приходит до любых изменений — файл
+    реестра не перезаписывается, файлы проектов не трогаются, каталоги и
+    пустой index.db не создаются, карантинная копия одна."""
     from fastapi.testclient import TestClient
     from src.web import app as app_module
 
-    pm = _quarantined_pm_with_project(tmp_path)
+    pm, corrupt = _broken_registry_pm(tmp_path, registry_state)
     monkeypatch.setattr(app_module, '_pm', pm)
     client = TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'})
 
-    requests = [
-        ('post', '/api/projects', {'project_id': 'new', 'name': 'New'}),
-        ('post', '/api/projects/p/update', {'name': 'Другое'}),
-        ('post', '/api/projects/p/sources', {'source_id': 'ext', 'label': 'Ext'}),
-        ('post', '/api/projects/p/sources/main/update', {}),
-        ('post', '/api/projects/p/sources/main/delete', {}),
-        ('post', '/api/projects/p/reindex', {}),
-        ('delete', '/api/projects/p', None),
-        ('post', '/api/projects/p/base', {'base_project': ''}),
-        ('post', '/api/projects/p/comparison', {'base_project': ''}),
-        ('post', '/api/projects/p/glossary', {'target': 'Справочник.X', 'terms': 'икс'}),
-        ('post', '/api/projects/p/glossary/no-such/delete', {}),
-    ]
-    for method, url, data in requests:
-        if data is None:
-            response = getattr(client, method)(url)
-        else:
-            response = getattr(client, method)(url, data=data)
-        assert response.status_code == 409, f'{method} {url} -> {response.status_code}'
+    # Карантинная копия создаётся один раз — до снимка каталога, чтобы
+    # последующие отказы не меняли дерево ни на один файл.
+    assert pm.registry_write_blocked_reason() == REGISTRY_WRITE_BLOCKED_TEXT
+    tree = _data_tree(tmp_path)
+
+    for method, url, data in _WRITE_ROUTES:
+        response = _fire(client, (method, url, data))
+        assert response.status_code == 409, f'{method} {url} -> {response.status_code}: {response.text[:200]}'
         assert response.json()['detail'] == REGISTRY_WRITE_BLOCKED_TEXT, f'{method} {url}'
 
     # Тот же текст — в MCP (isError), включая reindex и словарь.
@@ -386,12 +435,42 @@ def test_same_409_text_on_all_write_routes_when_registry_corrupt(tmp_path, monke
         assert text == f'Error: {REGISTRY_WRITE_BLOCKED_TEXT}', (tool, text)
 
     # Отказ был до любых изменений на диске: реестр не перезаписан, источник
-    # не удалён, каталоги новых проекта и источника не созданы, карантинная
-    # копия — одна.
-    assert pm.registry_path.read_bytes() == b'{broken'
+    # не удалён, каталоги новых проекта и источника не созданы, пустой
+    # index.db не появился, карантинная копия — одна.
+    assert pm.registry_path.read_bytes() == corrupt
     assert (tmp_path / 'projects' / 'p' / 'sources' / 'main').is_dir()
     assert not (tmp_path / 'projects' / 'p' / 'sources' / 'ext').exists()
     assert not (tmp_path / 'projects' / 'new').exists()
+    assert not (tmp_path / 'projects' / 'p' / 'index.db').exists()
+    assert len(list(tmp_path.glob('projects.json.corrupt-*'))) == 1
+    assert _data_tree(tmp_path) == tree
+    pm.close_all()
+
+
+@pytest.mark.parametrize('registry_state', ['warm', 'cold'])
+def test_refused_writes_leave_no_files_when_registry_corrupt(tmp_path, monkeypatch, registry_state):
+    """R4/R6: отказ маршрутов записи при повреждённом реестре приходит до
+    любых действий на диске — после каждого отказа снимок каталога данных
+    (все файлы с mtime и размером) не отличается от снимка до запроса.
+    В частности, отклонённый POST словаря при тёплом реестре не открывает
+    БД и не создаёт пустой projects/p/index.db, а 404-маршруты холодного
+    реестра не создают каталогов."""
+    from fastapi.testclient import TestClient
+    from src.web import app as app_module
+
+    pm, _corrupt = _broken_registry_pm(tmp_path, registry_state)
+    monkeypatch.setattr(app_module, '_pm', pm)
+    client = TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'})
+
+    # Карантинная копия — один раз, до снимка: отказы её не пересоздают.
+    assert pm.registry_write_blocked_reason() == REGISTRY_WRITE_BLOCKED_TEXT
+    for method, url, data in _WRITE_ROUTES:
+        before = _data_tree(tmp_path)
+        response = _fire(client, (method, url, data))
+        assert response.status_code == 409, f'{method} {url} -> {response.status_code}: {response.text[:200]}'
+        assert response.json()['detail'] == REGISTRY_WRITE_BLOCKED_TEXT, f'{method} {url}'
+        assert _data_tree(tmp_path) == before, f'{method} {url} изменил каталог данных'
+    assert not (tmp_path / 'projects' / 'p' / 'index.db').exists()
     assert len(list(tmp_path.glob('projects.json.corrupt-*'))) == 1
     pm.close_all()
 

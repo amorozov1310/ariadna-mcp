@@ -8,7 +8,7 @@ import os
 import traceback
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -70,6 +70,21 @@ def project_read_lease(project_id: str):
     # потоках. Читательскую аренду получают непосредственно SQL-операции.
     with get_pm().project_pin(project_id):
         yield
+
+
+def registry_writable() -> None:
+    """R6: единый отказ записи (409, REGISTRY_WRITE_BLOCKED_TEXT) — первой
+    зависимостью всех маршрутов записи Web UI, до разрешения проекта, до
+    открытия БД и до создания каталогов и файлов.
+
+    Холодный повреждённый реестр (перезапуск при уже битом projects.json,
+    валидного снимка в памяти нет) отвечает тем же кодом и текстом, что
+    тёплый и что MCP-инструменты записи, — а не 404 «проект не найден».
+    Идущая следом project_read_lease при этом не открывает index.db
+    отклонённого запроса (иначе оставался бы пустой файл индекса)."""
+    blocked = get_pm().registry_write_blocked_reason()
+    if blocked:
+        raise HTTPException(409, blocked)
 
 
 # ============================================

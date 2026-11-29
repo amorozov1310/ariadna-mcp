@@ -8,7 +8,7 @@ from urllib.parse import quote
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from .app import get_pm, templates, project_read_lease
+from .app import get_pm, templates, project_read_lease, registry_writable
 from ..core.project_manager import RegistryWriteBlocked, REGISTRY_WRITE_BLOCKED_TEXT
 
 router = APIRouter()
@@ -229,7 +229,7 @@ def diff_warming(project_id: str):
     return {"warming": get_pm().diff_warming(project_id)}
 
 
-@router.post("/api/projects/{project_id}/comparison")
+@router.post("/api/projects/{project_id}/comparison", dependencies=[Depends(registry_writable)])
 async def set_comparison(project_id: str, base_project: str = Form(''), release_project: str = Form(''),
                          next: str = Form('')):
     _project(project_id)
@@ -244,7 +244,7 @@ async def set_comparison(project_id: str, base_project: str = Form(''), release_
     return RedirectResponse(target, status_code=303)
 
 
-@router.post("/api/projects/{project_id}/base")
+@router.post("/api/projects/{project_id}/base", dependencies=[Depends(registry_writable)])
 async def set_base(project_id: str, base_project: str = Form('')):
     _project(project_id)
     try:

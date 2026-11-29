@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from ..core.glossary import split_terms
-from .app import get_pm, templates, project_read_lease
+from .app import get_pm, templates, project_read_lease, registry_writable
 
 router = APIRouter()
 
@@ -94,7 +94,8 @@ async def glossary_save(
     return RedirectResponse(f"/projects/{project_id}/glossary?saved={quote(entry.target)}", status_code=303)
 
 
-@router.post("/api/projects/{project_id}/glossary/{entry_id}/delete")
+@router.post("/api/projects/{project_id}/glossary/{entry_id}/delete",
+             dependencies=[Depends(registry_writable)])
 def glossary_delete(project_id: str, entry_id: str):
     project_id = _project(project_id).id
     pm = get_pm()
