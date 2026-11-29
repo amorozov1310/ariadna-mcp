@@ -142,6 +142,14 @@ _REPLACE_DELAY_SEC = 0.02
 _REGISTRY_LIFETIME_LOCKS: dict[str, dict] = {}
 _REGISTRY_LIFETIME_LOCKS_GUARD = threading.Lock()
 
+# R4: карантинная копия повреждённого projects.json — одна на процесс и
+# каталог данных: путь запоминается на время жизни процесса и повторно
+# используется, повторные обращения к невалидному файлу новых копий не
+# создают. Обычный словарь под замком, как _REGISTRY_LIFETIME_LOCKS: по
+# одной записи на каталог данных, значения — строки путей.
+_REGISTRY_QUARANTINE_PATHS: dict[str, str] = {}
+_REGISTRY_QUARANTINE_GUARD = threading.Lock()
+
 # R6: единый текст отказа записи на всех маршрутах — HTTP 409 в Web UI,
 # isError в MCP. Сюда же — истечение ожидания замка (R5) и недоступный файл
 # реестра (R3): причина — в логе, наружу — один код и один текст.
@@ -452,6 +460,13 @@ class ProjectManager:
         # отклоняется; первый запуск (файла ещё не было) создаёт его с нуля.
         self._registry_file_known = False
         self._registry_error: str | None = None
+        # R4: повреждённый projects.json скопирован в карантин — путь копии
+        # на время жизни процесса (общий с _REGISTRY_QUARANTINE_PATHS); None —
+        # карантин ещё не создавался или копию сохранить не удалось.
+        self._registry_quarantine_path: Path | None = None
+        # R4: файл реестра повреждён, а валидного состояния в памяти нет —
+        # чтение сообщает об этом явно, пустым реестром не подменяет.
+        self._registry_unreadable: bool = False
         # Последний успешно прочитанный или записанный снимок. Отказ записи
         # возвращает кэш к нему, даже если вызывающий уже поправил объект
         # в памяти, а файл в этот момент не читается (R7).
@@ -939,15 +954,38 @@ class ProjectManager:
             dropped = dropped or entry_dropped
         return _RegistrySnapshot(projects, quarantined, pending_deletions, dropped)
 
-    def _quarantine_corrupt_registry(self) -> None:
-        """Копия повреждённого projects.json рядом с оригиналом — один файл
-        на каждый случай повреждения, как при чтении (R4)."""
+    def _quarantine_corrupt_registry(self) -> Path | None:
+        """R4: копия повреждённого projects.json рядом с оригиналом.
+
+        Одна копия на процесс: путь запоминается на время жизни процесса
+        (в экземпляре и в общей на процесс карте _REGISTRY_QUARANTINE_PATHS) и
+        повторно используется — повторные обращения к невалидному файлу новых
+        копий не создают, содержимое копии остаётся байт-в-байт оригиналом в
+        момент первого обнаружения. Метка времени — по текущему времени,
+        безопасная для имён файлов на Windows. Возвращает путь копии или
+        None, если сохранить её не удалось.
+        """
+        remembered = self._registry_quarantine_path
+        if remembered is None:
+            with _REGISTRY_QUARANTINE_GUARD:
+                remembered_text = _REGISTRY_QUARANTINE_PATHS.get(self._registry_lock_key)
+            if remembered_text is not None:
+                remembered = Path(remembered_text)
+                self._registry_quarantine_path = remembered
+        if remembered is not None:
+            return remembered
         corrupt = self.registry_path.with_name(
-            f'projects.json.corrupt-{int(time.time())}-{os.getpid()}')
+            f'projects.json.corrupt-{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}')
         try:
             shutil.copy2(self.registry_path, corrupt)
         except OSError:
             logger.exception("Не удалось сохранить копию повреждённого projects.json")
+            return None
+        with _REGISTRY_QUARANTINE_GUARD:
+            _REGISTRY_QUARANTINE_PATHS[self._registry_lock_key] = str(corrupt)
+        self._registry_quarantine_path = corrupt
+        logger.error("Повреждённый projects.json скопирован в карантин: %s", corrupt)
+        return corrupt
 
     def _write_registry_file(self, data: dict):
         """Атомарная запись projects.json: другой процесс, перечитывающий
