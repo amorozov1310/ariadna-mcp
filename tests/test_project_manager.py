@@ -154,12 +154,15 @@ def test_registration_waits_until_project_file_cleanup_finishes(tmp_path, monkey
     pm = ProjectManager(str(tmp_path))
     pm.create_project('race', 'Old')
     project_dir = pm.projects_dir / 'race'
+    # R8: каталог проекта перед удалением переименовывается в резерв, поэтому
+    # рекурсивное удаление происходит уже по пути резерва.
+    project_reserve = pm.projects_dir / '.deleting-race'
     entered_delete, finish_delete, create_started, create_done = (Event() for _ in range(4))
     create_errors = []
     original = project_manager_module.remove_path_safely
 
     def paused(path, *args, **kwargs):
-        if Path(path) == project_dir and kwargs.get('recursive', True):
+        if Path(path) == project_reserve and kwargs.get('recursive', True):
             entered_delete.set()
             assert finish_delete.wait(5)
         return original(path, *args, **kwargs)
@@ -204,12 +207,14 @@ def test_other_process_registration_rejected_during_project_deletion(tmp_path, m
 
     pm = ProjectManager(str(tmp_path))
     pm.create_project('candidate', 'Candidate')
-    candidate_dir = pm.projects_dir / 'candidate'
+    # R8: каталог проекта перед удалением переименовывается в резерв, поэтому
+    # рекурсивное удаление происходит уже по пути резерва.
+    candidate_reserve = pm.projects_dir / '.deleting-candidate'
     entered_delete, finish_delete = Event(), Event()
     original = project_manager_module.remove_path_safely
 
     def paused(path, *args, **kwargs):
-        if Path(path) == candidate_dir and kwargs.get('recursive', True):
+        if Path(path) == candidate_reserve and kwargs.get('recursive', True):
             entered_delete.set()
             assert finish_delete.wait(10)
         return original(path, *args, **kwargs)

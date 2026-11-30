@@ -34,8 +34,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.core import platform_check
-from src.core.project_manager import (ProjectManager, RegistryWriteBlocked,
-                                      REGISTRY_WRITE_BLOCKED_TEXT)
+from src.core import project_manager as pm_module
+from src.core.fs_safety import RemovalResult
+from src.core.project_manager import (ProjectFilesNotRemovedError, ProjectManager,
+                                      RegistryWriteBlocked, REGISTRY_WRITE_BLOCKED_TEXT)
 from src.mcp_server.tools import execute_tool
 
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -1208,3 +1210,160 @@ def test_web_remove_source_second_call_is_explicit_error(tmp_path, monkeypatch):
         assert 'не найден или уже удалён' in second.json()['detail'], second.text
     finally:
         pm.close_all()
+
+
+# ─────────────────────────── R8: резерв при удалении ───────────────────────
+
+def _source_with_marker(pm: ProjectManager, project_id: str, source_id: str) -> Path:
+    pm.add_source(project_id, source_id, source_id)
+    source_dir = pm.projects_dir / project_id / 'sources' / source_id
+    (source_dir / 'keep.txt').write_text('данные клиента', encoding='utf-8')
+    return source_dir
+
+
+def test_remove_source_restores_reserve_when_registry_write_fails(tmp_path, monkeypatch):
+    """Запись реестра падает после переименования в резерв: каталог источника
+    возвращается на место с прежним содержимым, источник в реестре, резерва нет."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    source_dir = _source_with_marker(pm, 'p', 'main')
+    reserve = source_dir.parent / '.deleting-main'
+
+    def failing_mutate(self, mutator):
+        raise OSError('имитация отказа записи реестра')
+
+    monkeypatch.setattr(ProjectManager, '_mutate_registry', failing_mutate)
+    try:
+        with pytest.raises(OSError, match='имитация отказа записи реестра'):
+            pm.remove_source('p', 'main')
+        assert source_dir.exists()
+        assert (source_dir / 'keep.txt').read_text(encoding='utf-8') == 'данные клиента'
+        assert 'main' in [s.id for s in pm.get_project('p').sources]
+        assert not reserve.exists()
+    finally:
+        pm.close_all()
+
+
+def test_remove_source_leaves_no_directory_and_no_reserve(tmp_path):
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    source_dir = _source_with_marker(pm, 'p', 'main')
+    reserve = source_dir.parent / '.deleting-main'
+    try:
+        pm.remove_source('p', 'main')
+        assert not source_dir.exists()
+        assert not reserve.exists()
+        assert 'main' not in [s.id for s in pm.get_project('p').sources]
+    finally:
+        pm.close_all()
+
+
+def test_remove_source_reserve_failure_logs_path_and_recovery_discards(tmp_path, monkeypatch, caplog):
+    """Снятие резерва не удалось: источник из реестра убран, резерв остаётся,
+    путь в логе; восстановление дочищает резерв."""
+    import logging
+
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    source_dir = _source_with_marker(pm, 'p', 'main')
+    reserve = source_dir.parent / '.deleting-main'
+    real_remove = pm_module.remove_path_safely
+    fail = {'on': True}
+
+    def busy_remove(path, *args, **kwargs):
+        if fail['on'] and Path(path) == reserve:
+            return RemovalResult(False, 'файл занят')
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(pm_module, 'remove_path_safely', busy_remove)
+    try:
+        with caplog.at_level(logging.ERROR, logger='ariadna'):
+            pm.remove_source('p', 'main')
+        assert 'main' not in [s.id for s in pm.get_project('p').sources]
+        assert reserve.exists()
+        assert any(str(reserve) in record.getMessage() for record in caplog.records)
+
+        # Восстановление (при следующем доступе/старте) удаляет резерв.
+        fail['on'] = False
+        pm._recover_deletion_reserves()
+        assert not reserve.exists()
+    finally:
+        pm.close_all()
+
+
+def test_recovery_restores_source_reserve_after_crash(tmp_path):
+    """Падение после переименования до записи реестра: резерв есть, источник в
+    реестре. После восстановления каталог возвращён, reindex видит файлы."""
+    pm = _pm_with_indexed_project(tmp_path, 'p')
+    source_dir = pm.projects_dir / 'p' / 'sources' / 'main'
+    reserve = source_dir.parent / '.deleting-main'
+    os.replace(source_dir, reserve)            # имитация падения посреди удаления
+    assert reserve.exists()
+    assert not source_dir.exists()
+    assert 'main' in [s.id for s in pm.get_project('p').sources]
+    pm.close_all()
+
+    restarted = ProjectManager(str(tmp_path))  # восстановление при старте
+    try:
+        assert source_dir.exists()
+        assert not reserve.exists()
+        assert (source_dir / 'xml' / 'Configuration.xml').exists()
+        stats = restarted.reindex('p')
+        assert stats.total_objects > 0
+    finally:
+        restarted.close_all()
+
+
+def test_delete_project_reserve_failure_and_retry(tmp_path, monkeypatch):
+    """Неудача снятия резерва проекта: ошибка с путём резерва, pending_deletions
+    есть; повторное удаление дочищает резерв и снимает pending_deletions."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    reserve = pm.projects_dir / '.deleting-p'
+    real_remove = pm_module.remove_path_safely
+    fail = {'on': True}
+
+    def busy_remove(path, *args, **kwargs):
+        if fail['on'] and Path(path) == reserve:
+            return RemovalResult(False, 'файл занят')
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(pm_module, 'remove_path_safely', busy_remove)
+    try:
+        with pytest.raises(ProjectFilesNotRemovedError) as exc:
+            pm.delete_project('p')
+        assert str(reserve) in str(exc.value)
+        assert 'p' not in [project.id for project in pm.list_projects()]
+        assert reserve.exists()
+        assert 'p' in pm._pending_project_deletions
+
+        fail['on'] = False
+        assert pm.delete_project('p') is True
+        assert not reserve.exists()
+        assert 'p' not in pm._pending_project_deletions
+    finally:
+        pm.close_all()
+
+
+def test_deletion_reserve_not_listed_as_project_or_source(tmp_path):
+    """Резерв (имя с префиксом .deleting-) не попадает в list_projects и в
+    список источников, а проект-резерв без записи реестра дочищается."""
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    source_dir = _source_with_marker(pm, 'p', 'main')
+    os.replace(source_dir, source_dir.parent / '.deleting-main')
+    (pm.projects_dir / '.deleting-ghost').mkdir()   # резерв несуществующего проекта
+    try:
+        assert [project.id for project in pm.list_projects()] == ['p']
+        assert [s.id for s in pm.get_project('p').sources] == ['main']
+        assert not any(project.id.startswith('.deleting') for project in pm.list_projects())
+    finally:
+        pm.close_all()
+
+    # Резерв проекта, которого нет в реестре, удаляется при восстановлении.
+    restarted = ProjectManager(str(tmp_path))
+    try:
+        assert not (pm.projects_dir / '.deleting-ghost').exists()
+        assert (restarted.projects_dir / 'p' / 'sources' / 'main').exists()
+    finally:
+        restarted.close_all()

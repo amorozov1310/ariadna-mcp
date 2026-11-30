@@ -147,10 +147,13 @@ def test_web_ui_reports_failed_removal_as_500(monkeypatch):
             r = client.delete('/api/projects/p1')
             assert r.status_code == 500, r.text
             assert 'Повторите удаление' in r.json()['detail']
-            assert str(pm.projects_dir / 'p1') in r.json()['detail']
+            # R8: каталог проекта перед удалением переименовывается в резерв,
+            # поэтому отказ называет путь резерва, а не каталога проекта.
+            assert str(pm.projects_dir / '.deleting-p1') in r.json()['detail']
             monkeypatch.setattr(pm_module.shutil, 'rmtree', real_rmtree)
             assert client.delete('/api/projects/p1').status_code == 200
             assert not (pm.projects_dir / 'p1').exists()
+            assert not (pm.projects_dir / '.deleting-p1').exists()
         finally:
             pm.close_all()
 
@@ -214,12 +217,14 @@ def test_injected_removal_reason_reaches_delete_responses(monkeypatch, tmp_path)
     pm.create_project('q', 'q')
     temp_archive = pm._index_path('p').parent / '.platform-check-x.zip.1.tmp'
     temp_archive.write_bytes(b'tmp')
-    project_dir_q = pm.projects_dir / 'q'
+    # R8: каталог проекта перед удалением переименовывается в резерв — отказ
+    # снятия резерва доходит до ответа с путём резерва.
+    project_reserve_q = pm.projects_dir / '.deleting-q'
     monkeypatch.setattr(app_module, '_pm', pm)
     real_remove = fs_safety.remove_path_safely
 
     def injected(path, *args, **kwargs):
-        if Path(path) in (temp_archive, project_dir_q):
+        if Path(path) in (temp_archive, project_reserve_q):
             return fs_safety.RemovalResult(False, 'INJECTED_BUSY')
         return real_remove(path, *args, **kwargs)
 
@@ -237,7 +242,7 @@ def test_injected_removal_reason_reaches_delete_responses(monkeypatch, tmp_path)
         response = client.delete('/api/projects/q')
         assert response.status_code == 500, response.text
         assert 'INJECTED_BUSY' in response.json()['detail']
-        assert project_dir_q.exists()
+        assert project_reserve_q.exists()
     finally:
         pm.close_all()
 

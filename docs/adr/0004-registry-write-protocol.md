@@ -243,10 +243,13 @@ MCP-сервер (`src/main.py:52-56`, `src/main.py:105-117`), поэтому п
   сбое (например, файл занят на Windows) в логе — путь к резерву, а
   повторное удаление дочищает и снимает его; проект в реестре и каталог на
   диске не расходятся без следа для восстановления.
-- **Сейчас:** нет. `_delete_project` удаляет каталоги сразу после правки
-  реестра (`src/core/project_manager.py:664-696`), резерва удаления нет;
-  при `ProjectFilesNotRemovedError` реестр уже без проекта, а файлы остаются
-  (`src/core/project_manager.py:102-110,691-694`). Вводится впервые.
+- **Сейчас:** реализовано. `_remove_source` перед записью реестра атомарно
+  переименовывает `sources/<source_id>` в резерв `sources/.deleting-<source_id>`
+  в том же каталоге и возвращает его при сбое `_mutate_registry`;
+  `_delete_project_locked` переименовывает `projects/<id>` в
+  `projects/.deleting-<id>` перед рекурсивным удалением. Восстановление после
+  падения посреди записи — `_recover_deletion_reserves`, вызываемая из
+  `_load_registry_locked` (`src/core/project_manager.py`).
 - **Проверяется:** `tests/test_delete_order.py` (уже есть — порядок
   «реестр → индекс → файлы»), новый тест сбоя удаления и снятия резерва в
   `tests/test_registry_write_protocol.py`.
@@ -423,7 +426,7 @@ MCP-сервер (`src/main.py:52-56`, `src/main.py:105-117`), поэтому п
 | R5 | Реализовано | `src/core/project_manager.py`, `_source_transaction` |
 | R6 | Реализовано | Единый отказ 409 на всех маршрутах записи |
 | R7 | Реализовано | `src/core/project_manager.py`, `_mutate_registry` |
-| R8 | Не реализовано (резерв при удалении) | issue #106 |
+| R8 | Реализовано | `src/core/project_manager.py`, `_remove_source`, `_delete_project_locked`, `_recover_deletion_reserves` |
 | R9 | Не реализовано (канонический ID) | issue #106 |
 | R10 | Реализовано | `src/core/project_manager.py`, `_copy_sqlite_integrity` |
 | R11 | Реализовано | `src/core/project_manager.py`, `_wait_bounded` |

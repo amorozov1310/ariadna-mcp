@@ -43,6 +43,13 @@ PROJECT_ERROR_CACHE_LIMIT = 128
 BACKGROUND_ERROR_CACHE_LIMIT = 64
 PROJECT_ID_MAX_LENGTH = 64
 _RESERVED_PROJECT_IDS = frozenset({'reports', 'platform-help'})
+# R8: префикс резерва удаления. Каталог источника/проекта перед безвозвратным
+# удалением атомарно переименовывается в резерв с этим префиксом в том же
+# родительском каталоге. Точка не входит в допустимый алфавит ID (латиница,
+# цифры, дефис, подчёркивание — _validate_project_id/_validate_source_id),
+# поэтому резерв не может совпасть с валидным ID и не попадает ни в списки
+# источников (реестр), ни в обход выгрузок (xml_path из реестра).
+_DELETION_RESERVE_PREFIX = '.deleting-'
 _WINDOWS_RESERVED_NAMES = frozenset({
     'con', 'prn', 'aux', 'nul',
     *(f'com{i}' for i in range(1, 10)),
@@ -901,6 +908,10 @@ class ProjectManager:
             self._pending_project_deletions = set()
             self._registry_sig = None
 
+        # R8: восстановить резервы удаления, оставшиеся после падения посреди
+        # записи (реестр только что перечитан — решения принимаются по нему).
+        self._recover_deletion_reserves()
+
         if read is not None and snapshot.dropped:
             # Записать сразу, чтобы отброшенные поля не разбирались заново
             # при каждой загрузке — той же единой точкой записи (R2).
@@ -919,6 +930,80 @@ class ProjectManager:
                 logger.warning("Реестр требует миграции, но запись недоступна (только чтение)")
 
         return self._registry
+
+    def _recover_deletion_reserves(self) -> None:
+        """R8: восстановить резервы удаления после падения посреди записи.
+
+        Вызывается из _load_registry_locked под реестровым замком сразу после
+        загрузки реестра (новых замков не берёт) — то есть при старте и при
+        любом перечитывании projects.json. Решения принимаются по свежему
+        self._registry:
+
+        - Источник: резерв есть, источник в реестре, а живого каталога нет —
+          резерв возвращается на место; источника в реестре нет — резерв
+          удаляется (продолжение удаления источника).
+        - Проект: резерв проекта, которого нет в реестре, — удаляется
+          (продолжение pending_deletions); проект в реестре, а живого каталога
+          нет — резерв возвращается на место.
+        """
+        if self.registry_readonly:
+            return
+        registry = self._registry or {}
+        project_roots = {pid: self.projects_dir / pid for pid in registry}
+        for reserve in self._deletion_reserve_entries(self.projects_dir):
+            pid = reserve.name[len(_DELETION_RESERVE_PREFIX):]
+            if not pid:
+                continue
+            live = self.projects_dir / pid
+            registered = any(p.casefold() == pid.casefold() for p in registry)
+            if registered and not (live.exists() or is_link_like(live)):
+                self._restore_deletion_reserve(reserve, live)
+            elif not registered:
+                self._discard_deletion_reserve(reserve, self.projects_dir,
+                                               tuple(project_roots.values()))
+        for pid, project in registry.items():
+            sources_dir = self.projects_dir / pid / 'sources'
+            if not sources_dir.is_dir():
+                continue
+            protected = tuple(root for other_pid, root in project_roots.items()
+                              if other_pid != pid)
+            for reserve in self._deletion_reserve_entries(sources_dir):
+                sid = reserve.name[len(_DELETION_RESERVE_PREFIX):]
+                if not sid:
+                    continue
+                live = sources_dir / sid
+                registered_source = any(s.id == sid for s in project.sources)
+                if registered_source and not (live.exists() or is_link_like(live)):
+                    self._restore_deletion_reserve(reserve, live)
+                elif not registered_source:
+                    self._discard_deletion_reserve(reserve, self.projects_dir, protected)
+
+    @staticmethod
+    def _deletion_reserve_entries(directory: Path) -> list[Path]:
+        try:
+            return [entry for entry in directory.iterdir()
+                    if entry.name.startswith(_DELETION_RESERVE_PREFIX)]
+        except OSError:
+            return []
+
+    @staticmethod
+    def _restore_deletion_reserve(reserve: Path, live: Path) -> None:
+        try:
+            replace_with_retry(reserve, live)
+            logger.warning("Восстановлен резерв удаления %s -> %s", reserve, live)
+        except OSError:
+            logger.exception("Не удалось восстановить резерв удаления %s -> %s", reserve, live)
+
+    @staticmethod
+    def _discard_deletion_reserve(reserve: Path, allowed_root: Path, protected: tuple) -> None:
+        result = None
+        try:
+            result = remove_path_safely(reserve, allowed_root, protected_roots=protected)
+        except OSError:
+            logger.exception("Не удалось удалить резерв удаления %s", reserve)
+        if not result:
+            logger.error("Резерв удаления %s остаётся — удалите его вручную или "
+                         "повторите удаление проекта/источника.", reserve)
 
     def _parse_registry_data(self, data: dict) -> '_RegistrySnapshot':
         """Разбор содержимого реестра — единственный валидатор и для чтения, и
@@ -1658,28 +1743,48 @@ class ProjectManager:
                  index_parent: current_index_root,
                  legacy_report_dir: service_root,
                  report_dir: current_index_root}
+        project_reserve = self.projects_dir / f'{_DELETION_RESERVE_PREFIX}{physical_id}'
         for path in dict.fromkeys(candidates):
-            if not path.exists() and not is_link_like(path):
-                continue
+            removal_path = path
             try:
                 root = roots[path]
-                resolved = path.resolve()
+                # R8: каталог проекта перед рекурсивным удалением атомарно
+                # переименовывается в резерв в том же projects/ (не удаляется
+                # сразу): при падении до снятия резерва выгрузка восстановима.
+                # Повторное удаление дочищает уже переименованный резерв.
+                if path == project_dir and not is_link_like(path):
+                    # Отказ на любом шаге ниже называет путь резерва (R8).
+                    removal_path = project_reserve
+                    if path.exists():
+                        if project_reserve.exists() or is_link_like(project_reserve):
+                            result = remove_live(project_reserve, self.projects_dir)
+                            if not result:
+                                raise OSError(getattr(result, 'reason', None) or
+                                              'устаревший резерв не удалён')
+                        replace_with_retry(path, project_reserve)
+                    elif project_reserve.exists() or is_link_like(project_reserve):
+                        pass
+                    else:
+                        continue
+                if not removal_path.exists() and not is_link_like(removal_path):
+                    continue
+                resolved = removal_path.resolve()
                 protected = any(
                     resolved == service.resolve() or
-                    _is_within(service, path)
+                    _is_within(service, removal_path)
                     for service in service_paths if service.exists()
                 )
                 protected = protected or any(
-                    _resolved_path(other) == _resolved_path(path) or
-                    _is_within(other, path)
+                    _resolved_path(other) == _resolved_path(removal_path) or
+                    _is_within(other, removal_path)
                     for other in other_project_paths if other.exists()
                 )
-                if is_link_like(path):
-                    result = remove_live(path, root)
+                if is_link_like(removal_path):
+                    result = remove_live(removal_path, root)
                     if not result:
                         raise OSError(getattr(result, 'reason', None) or 'ссылка не удалена')
                     continue
-                if not _is_within(path, root) or protected:
+                if not _is_within(removal_path, root) or protected:
                     # Для ID, совпадающих со старым общим каталогом справки
                     # или отчётов, удаляем только явно принадлежащие проекту
                     # файлы; содержимое родителя остаётся нетронутым.
@@ -1704,18 +1809,18 @@ class ProjectManager:
                             raise OSError(getattr(result, 'reason', None) or
                                           'каталог отчётов не удалён')
                     else:
-                        result = remove_live(path, root)
+                        result = remove_live(removal_path, root)
                         if not result:
                             raise OSError(getattr(result, 'reason', None) or 'каталог проекта не удалён')
                 else:
-                    result = remove_live(path, root)
+                    result = remove_live(removal_path, root)
                     if not result:
                         raise OSError(getattr(result, 'reason', None) or
                                       'каталог проекта не удалён')
             except OSError as e:
                 logger.error("Проект %s убран из реестра, но каталог %s удалить не удалось: %s. "
-                             "Повторите удаление, чтобы дочистить.", project_id, path, e)
-                raise ProjectFilesNotRemovedError(project_id, path, e) from e
+                             "Повторите удаление, чтобы дочистить.", project_id, removal_path, e)
+                raise ProjectFilesNotRemovedError(project_id, removal_path, e) from e
 
         # Удалить пустую старую общую папку после очистки последнего проекта.
         try:
@@ -2049,24 +2154,54 @@ class ProjectManager:
         if source is None:
             raise KeyError(_missing_source_error(project_id, source_id))
 
-        # Remove source directory — вне блокировки реестра.
         source_dir = self.projects_dir / project_id / 'sources' / source_id
+        reserve = source_dir.parent / f'{_DELETION_RESERVE_PREFIX}{source_id}'
+        protected_roots = tuple(self.projects_dir / p.id
+                                for p in self.list_projects()
+                                if p.id != project_id)
+        renamed = False
         if source_dir.exists():
-            result = remove_path_safely(source_dir, self.projects_dir,
-                                        protected_roots=tuple(self.projects_dir / p.id
-                                                             for p in self.list_projects()
-                                                             if p.id != project_id))
-            if not result:
-                raise OSError(result.reason or f'Не удалось удалить источник {source_dir}')
+            if reserve.exists() or is_link_like(reserve):
+                # Устаревший резерв (штатный поток сюда не приходит — его чистит
+                # _recover_deletion_reserves): удалить, чтобы не смешать выгрузки.
+                result = remove_path_safely(reserve, self.projects_dir,
+                                            protected_roots=protected_roots)
+                if not result:
+                    raise OSError(result.reason or f'Не удалось удалить устаревший резерв {reserve}')
+            replace_with_retry(source_dir, reserve)
+            renamed = True
 
-        # Remove from registry — только своя запись на свежем снимке (R2/R7).
-        def mutate(disk, parsed):
-            entry = disk['projects'].get(project_id)
-            if entry is None:
-                return False
-            entry['sources'] = [s for s in entry.get('sources', [])
-                                if s.get('id') != source_id]
-        self._mutate_registry(mutate)
+        try:
+            # Remove from registry — только своя запись на свежем снимке (R2/R7).
+            def mutate(disk, parsed):
+                entry = disk['projects'].get(project_id)
+                if entry is None:
+                    return False
+                entry['sources'] = [s for s in entry.get('sources', [])
+                                    if s.get('id') != source_id]
+            self._mutate_registry(mutate)
+        except BaseException:
+            # Запись реестра не удалась — источник в реестре остался: вернуть
+            # каталог из резерва и пробросить исключение (данные не потеряны).
+            if renamed:
+                try:
+                    replace_with_retry(reserve, source_dir)
+                except OSError:
+                    logger.exception("Не удалось вернуть резерв источника %s/%s из %s — "
+                                     "каталог восстановится при следующем обращении",
+                                     project_id, source_id, reserve)
+            raise
+
+        # Реестр обновлён — резерв больше не нужен. Неудача его снятия не
+        # отменяет удаление источника: резерв дочистит _recover_deletion_reserves.
+        if renamed:
+            result = remove_path_safely(reserve, self.projects_dir,
+                                        protected_roots=protected_roots)
+            if not result:
+                logger.error("Источник %s/%s убран из реестра, но резерв %s удалить "
+                             "не удалось: %s. Резерв будет удалён при следующем "
+                             "восстановлении.", project_id, source_id, reserve,
+                             result.reason)
 
     def source_path(self, project_id: str, rel: str) -> Path:
         """Путь к каталогу источника (xml_path).
