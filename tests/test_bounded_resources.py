@@ -374,6 +374,30 @@ def test_close_all_closes_overflow_after_leased_operation_finishes(tmp_path, mon
         pm.close_all()
 
 
+def test_close_all_does_not_hang_on_active_read_lease(tmp_path, monkeypatch, caplog):
+    """close_all не ждёт вечно активный запрос читателя (аренда чтения): по
+    истечении предела — строка в лог с именем индекса и продолжение закрытия
+    (issue #107, п.5)."""
+    import logging
+    import src.core.project_manager as project_manager
+
+    pm = ProjectManager(str(tmp_path / 'data'))
+    pm.create_project('p', 'P')
+    db = pm.get_db('p')
+    monkeypatch.setattr(project_manager, '_READER_CLOSE_WAIT_SEC', 0.1)
+    try:
+        # Аренда чтения удерживается дольше предела ожидания закрытия.
+        with db.read_lease():
+            with caplog.at_level(logging.ERROR, logger='ariadna'):
+                started = time.monotonic()
+                pm.close_all()
+                elapsed = time.monotonic() - started
+            assert elapsed < 5, 'close_all завис на активном запросе читателя'
+            assert any('не завершил запрос' in (r.getMessage() or '') for r in caplog.records)
+    finally:
+        pm.close_all()
+
+
 def test_reindex_warms_after_all_independent_writers_finish(tmp_path, monkeypatch):
     pm = ProjectManager(str(tmp_path / 'data'))
     for i in range(8):

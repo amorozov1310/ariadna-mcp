@@ -572,6 +572,14 @@ def test_permission_retry_releases_both_locks_before_sleep(tmp_path, monkeypatch
     monkeypatch.setattr(auth, '_TOKEN_READ_RETRY_BUDGET_SEC', 0.5, raising=False)
     monkeypatch.setattr(store, '_lock', ObservedInProcessLock(store._lock))
     monkeypatch.setattr(auth, '_TokenFileLock', ObservedFileLock)
+    # Свежая отметка хэш-проверки: нефорсированное _reload() в verify вернётся
+    # из кэша (окно 100 мс), и первый read_bytes (PermissionError от
+    # denied_once) случится в форсированном перечитывании с файловой
+    # блокировкой — именно его паузу (отпускание обеих блокировок) проверяет
+    # тест. Иначе при долгой настройке теста кэш успел бы протухнуть, и отказ
+    # пришёлся бы на нефорсированное чтение без файловой блокировки — тест
+    # зависел бы от загрузки машины.
+    store._last_hash_check_ns = time.monotonic_ns()
 
     def verify():
         verifier_context.active = True

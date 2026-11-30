@@ -146,3 +146,46 @@ def test_corrupt_registry_logged_once_not_per_read(tmp_path, caplog):
     lines = [r.getMessage() for r in caplog.records
              if 'Повреждён projects.json' in (r.getMessage() or '')]
     assert len(lines) == 1, lines
+
+
+# ─────────── временная недоступность при кэше не даёт «corrupt» ──────────────
+
+def test_temporary_partial_write_does_not_flag_cached_registry_corrupt(tmp_path, monkeypatch):
+    """Внешняя частичная запись projects.json при существующем кэше не даёт
+    ложную тревогу «corrupt»: состояние 'ok', /ready не превращается в corrupt,
+    карантин не создаётся (замечание из приёмки #116, п.1). Полностью битый
+    файл без кэша (новый менеджер) — по-прежнему 503/corrupt."""
+    from fastapi.testclient import TestClient
+    from src.web import app as app_module
+
+    registry = tmp_path / 'projects.json'
+
+    pm = ProjectManager(str(tmp_path))
+    pm.create_project('p', 'P')
+    monkeypatch.setattr(app_module, '_pm', pm)
+    client = TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'})
+    try:
+        assert pm.registry_state()['status'] == 'ok'
+        # Внешняя частичная запись (оборванный JSON) — валидный снимок в памяти
+        # есть, поэтому пометки повреждения и карантина быть не должно.
+        registry.write_bytes(b'{broken partial')
+        assert pm.registry_state()['status'] == 'ok'
+        assert pm.registry_read_blocked_reason() is None
+        assert not list(tmp_path.glob('projects.json.corrupt-*'))
+        # /ready не превращается в «corrupt» (проект 'new' → ready=False, но не corrupt).
+        assert client.get('/ready').json().get('status') != 'corrupt'
+    finally:
+        pm.close_all()
+
+    # Полностью битый файл без кэша (новый менеджер) — 503/corrupt (#116).
+    registry.write_bytes(b'{broken')
+    pm2 = ProjectManager(str(tmp_path))
+    monkeypatch.setattr(app_module, '_pm', pm2)
+    client2 = TestClient(app_module.app, headers={'Host': '127.0.0.1:19878'})
+    try:
+        response = client2.get('/ready')
+        assert response.status_code == 503
+        assert response.json()['status'] == 'corrupt'
+        assert list(tmp_path.glob('projects.json.corrupt-*'))
+    finally:
+        pm2.close_all()

@@ -9,6 +9,7 @@ scripts/live_check.py против настоящего сервера: `python 
 
 import importlib.util
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -24,6 +25,22 @@ from tests.fixtures.generate_platform_help import context_book, query_book
 ROOT = Path(__file__).resolve().parent.parent
 
 pytestmark = pytest.mark.live
+
+
+def _rmtree_robust(path: str) -> None:
+    """Удалить временный каталог с повторами: на Windows server.log ещё
+    ненадолго удерживается завершившимся сервером (WinError 32), а короткий
+    повтор с паузой пережидает занятость файла."""
+    for attempt in range(10):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt == 9:
+                raise
+            time.sleep(0.04 * (attempt + 1))
 
 
 def _load_live_check():
@@ -45,7 +62,9 @@ def native_server(request, monkeypatch):
     """Сервер без Docker, как при разработке: python -m src.main."""
     live_check = _load_live_check()
     web_port, mcp_port = _free_port(), _free_port()
-    with tempfile.TemporaryDirectory() as tmpdir:
+    tmpdir = tempfile.mkdtemp(prefix='ariadna-live-')
+    log = None
+    try:
         env = {**os.environ, 'DATA_DIR': os.path.join(tmpdir, 'data'), 'WEB_PORT': str(web_port),
                'MCP_HTTP_PORT': str(mcp_port), 'LISTEN_ADDR': '127.0.0.1',
                'MCP_ALLOWED_HOSTS': 'ariadna.lan',
@@ -68,31 +87,38 @@ def native_server(request, monkeypatch):
         env['ARIADNA_PLATFORM'] = str(platform)
         env.pop('INDEX_DIR', None)
         log_path = os.path.join(tmpdir, 'server.log')
-        with open(log_path, 'w', encoding='utf-8') as log:
-            proc = subprocess.Popen(command, cwd=ROOT, env=env,
-                                    stdout=log, stderr=subprocess.STDOUT)
-            ctx = live_check.LiveContext(web=f'http://127.0.0.1:{web_port}',
-                                         mcp=f'http://127.0.0.1:{mcp_port}/mcp', quick=True)
-            try:
-                deadline = time.time() + 60
-                while True:
-                    try:
-                        if ctx.web_get('/health').status_code == 200:
-                            with socket.create_connection(('127.0.0.1', mcp_port), timeout=1):
-                                break
-                    except Exception:
-                        pass
-                    if proc.poll() is not None or time.time() > deadline:
-                        pytest.fail("сервер не поднялся:\n" + Path(log_path).read_text(encoding='utf-8'))
-                    time.sleep(0.3)
-                yield live_check, ctx, log_path, licensed
-            finally:
-                proc.terminate()
+        log = open(log_path, 'w', encoding='utf-8')
+        proc = subprocess.Popen(command, cwd=ROOT, env=env,
+                                stdout=log, stderr=subprocess.STDOUT)
+        ctx = live_check.LiveContext(web=f'http://127.0.0.1:{web_port}',
+                                     mcp=f'http://127.0.0.1:{mcp_port}/mcp', quick=True)
+        try:
+            deadline = time.time() + 60
+            while True:
                 try:
-                    proc.wait(20)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(20)
+                    if ctx.web_get('/health').status_code == 200:
+                        with socket.create_connection(('127.0.0.1', mcp_port), timeout=1):
+                            break
+                except Exception:
+                    pass
+                if proc.poll() is not None or time.time() > deadline:
+                    pytest.fail("сервер не поднялся:\n" + Path(log_path).read_text(encoding='utf-8'))
+                time.sleep(0.3)
+            yield live_check, ctx, log_path, licensed
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(20)
+    finally:
+        # Закрыть дескриптор лога до удаления каталога: на Windows открытый
+        # файл нельзя удалить (WinError 32), а сам каталог чистится с повторами.
+        if log is not None:
+            log.flush()
+            log.close()
+        _rmtree_robust(tmpdir)
 
 
 def test_live_check_passes_and_cleans_up(native_server, capsys):
