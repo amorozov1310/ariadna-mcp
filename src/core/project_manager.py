@@ -2077,6 +2077,8 @@ class ProjectManager:
         would be removed" summary the MCP tool returns when called
         without confirm=true.
         """
+        # R9: чтение индекса и пути источника — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         project = self.get_project(project_id)
         source = next((s for s in project.sources if s.id == source_id), None)
         if source is None:
@@ -2251,6 +2253,8 @@ class ProjectManager:
 
     def get_source_xml_path(self, project_id: str, source_id: str) -> Path | None:
         """Get absolute path to source's XML directory."""
+        # R9: путь склеивается с каталогом канонического ID реестра.
+        project_id = self._canonical_project_id(project_id)
         project = self.get_project(project_id)
         for s in project.sources:
             if s.id == source_id and s.xml_path:
@@ -2363,6 +2367,8 @@ class ProjectManager:
         """Зарегистрировать существующую локальную выгрузку перед ответом ready."""
         # R1: регистрация пути — запись реестра; без владения каталогом — отказ.
         self._ensure_writable()
+        # R9: запись реестра и пути источников — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         source = next((s for s in self.get_project(project_id).sources if s.id == source_id), None)
         if source is not None:
             workspace = self._source_delta_workspace(project_id, source_id)
@@ -2411,6 +2417,8 @@ class ProjectManager:
 
     def source_file_manifest(self, project_id: str, source_id: str) -> dict:
         """Файловый манифест выгрузки; кэш расположен рядом с проектом, вне xml/."""
+        # R9: кэш манифеста и workspace — по каноническому ID реестра.
+        project_id = self._canonical_project_id(project_id)
         with self._no_reindex(project_id):
             root = self._source_file_root(project_id, source_id)
             workspace = self._source_delta_workspace(project_id, source_id)
@@ -2426,6 +2434,8 @@ class ProjectManager:
         """Применить разницу под той же блокировкой, что защищает индексацию."""
         # R1: процесс без владения каталогом data/ отклоняется до файловой работы.
         self._ensure_writable()
+        # R9: workspace, кэш манифеста и запись реестра — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         with self._no_reindex(project_id):
             project = self.get_project(project_id)
             source = next((s for s in project.sources if s.id == source_id), None)
@@ -3001,6 +3011,8 @@ class ProjectManager:
         """Каталоги других зарегистрированных проектов — защита очистки архивов
         отчётов. Общий корень индексов объединяет проекты, и без этого списка
         ссылка между каталогами двух проектов внутри корня не распознаётся."""
+        # R9: путь индекса и выбор версии отчёта — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         current_index_root = self.index_dir or self.projects_dir
         with self._registry_lock():
             self._load_registry()
@@ -3164,6 +3176,8 @@ class ProjectManager:
         """Отличия проекта от базы (src/core/base_diff.py). Пересчитывается,
         только когда переиндексирован проект или база. ValueError — базы нет,
         она не готова или проект сейчас индексируется."""
+        # R9: ключ кэша сравнений — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         return self._diff_between(project_id, self._base_of(project_id), source_id)
 
     def _cached_diff(self, project_id: str, base_id: str, source_id: str | None = None):
@@ -3216,6 +3230,8 @@ class ProjectManager:
         релиза с базой). Нет — считает их в фоне и возвращает False: Web UI
         показывает «идёт сравнение» и ждёт (diff_warming). ValueError — базы
         или релиза нет, они не готовы."""
+        # R9: ключи кэша сравнений и фонового прогрева — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         base_id = self._base_of(project_id)
         release_id = (release_id or '').strip()
         pairs = [(project_id, base_id)] + ([(release_id, base_id)] if release_id else [])
@@ -3265,6 +3281,8 @@ class ProjectManager:
 
     def index_error(self, project_id: str) -> str:
         """Причина последней ошибки; sidecar сохраняет её между запусками."""
+        # R9: ключ кэша ошибки и путь sidecar — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         with self._base_diff_lock:
             message = self._index_errors.get(project_id)
             if message is not None:
@@ -3311,6 +3329,8 @@ class ProjectManager:
 
     def diff_warming(self, project_id: str) -> bool:
         """Идёт ли фоновый расчёт сравнений проекта (warm_diffs)."""
+        # R9: ключ кэша фонового прогрева — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         with self._base_diff_lock:
             thread = self._warming.get(project_id)
         return thread is not None and thread.is_alive()
@@ -3327,6 +3347,8 @@ class ProjectManager:
                 pass
 
     def get_update_conflicts(self, project_id: str, release_id: str = '', source_id: str | None = None):
+        # R9: ключ кэша сравнений — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         # После расчёта сравнений ещё читаются перехваты исходного проекта.
         # Удержать его аренду до конца всего ответа (включая MCP-форматирование).
         with self.read_lease(project_id):
@@ -3436,6 +3458,8 @@ class ProjectManager:
 
         diff — итоги сравнения с типовой (BaseDiff.totals); broken — число
         вызовов несуществующих и неэкспортных методов; glossary — записей словаря."""
+        # R9: ключи кэшей сравнений и проверки вызовов — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         out: dict = {}
         try:
             out['glossary'] = len(self.get_glossary(project_id).entries())
@@ -3464,6 +3488,8 @@ class ProjectManager:
 
     def broken_calls_ready(self, project_id: str) -> bool:
         """Посчитана ли проверка вызовов для текущего индекса (есть в кэше)."""
+        # R9: ключ кэша проверки вызовов — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         # _diff_key выполняет SQL через читателя. Удерживаем Database в пуле
         # и соединение до завершения сверки с кэшем.
         with self.read_lease(project_id) as db:
@@ -3478,6 +3504,8 @@ class ProjectManager:
         """Готова ли проверка вызовов; нет — считает её в фоне (на крупной
         конфигурации это десятки секунд) и возвращает False: страница
         открывается сразу с «Идёт проверка…» и ждёт."""
+        # R9: ключи кэша прогрева и ошибок проверки — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         with self._base_diff_lock:
             if self._closing_checks:
                 return False
@@ -3534,6 +3562,8 @@ class ProjectManager:
 
     def checks_warming(self, project_id: str) -> bool:
         """Идёт ли фоновая проверка вызовов проекта."""
+        # R9: ключ кэша прогрева проверки — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         with self._base_diff_lock:
             thread = self._checks_warming.get(project_id)
         return thread is not None and thread.is_alive()
@@ -3542,6 +3572,8 @@ class ProjectManager:
         """Вызовы несуществующих и неэкспортных методов (src/core/broken_calls.py).
         Полный результат кэшируется до переиндексации: страница и постраничная
         выдача MCP не пересчитывают его на каждый запрос."""
+        # R9: ключ кэша проверки вызовов — по каноническому ID.
+        project_id = self._canonical_project_id(project_id)
         with self.read_lease(project_id) as db:
             return self._broken_calls_for_db(project_id, db, source_id, module_name)
 
