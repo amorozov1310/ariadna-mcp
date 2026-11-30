@@ -352,12 +352,21 @@ def ready(project: str | None = None):
     """Готовность проектов отвечать на запросы (docs/operations.md): 200 —
     готовы, 503 — нет (идёт переиндексация, ошибка, не проиндексирован).
     ?project=ID — один проект, 404 — его нет. Только реестр и строка
-    index_state — годится для частого опроса."""
+    index_state — годится для частого опроса.
+
+    Повреждённый projects.json — не «проектов нет», а явное состояние с
+    причиной и путём карантинной копии (503): реестр не читается, записи
+    заблокированы. /health от этого не меняется — healthcheck контейнера
+    остаётся «процесс жив». """
+    pm = get_pm()
+    state = pm.registry_state()
+    if state['status'] == 'corrupt':
+        return JSONResponse({'ready': False, **state}, status_code=503)
     if project is None:
-        body = readiness(get_pm())
+        body = readiness(pm)
     else:
         try:
-            body = project_readiness(get_pm(), project)
+            body = project_readiness(pm, project)
         except (KeyError, ProjectNotFoundError, IndexRemovedError):
             # JSON и без Accept: /ready опрашивают curl и оркестраторы.
             return JSONResponse({'detail': f'проект {project} не найден'}, status_code=404)

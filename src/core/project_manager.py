@@ -163,6 +163,13 @@ _REGISTRY_QUARANTINE_GUARD = threading.Lock()
 REGISTRY_WRITE_BLOCKED_TEXT = ('реестр занят другим процессом; этот экземпляр '
                                'работает только на чтение')
 
+# R4: единый текст «реестр не читается» — для /ready и MCP при повреждённом
+# projects.json (по образцу REGISTRY_WRITE_BLOCKED_TEXT). {path} — путь
+# карантинной копии, подставляется один раз в registry_read_blocked_reason и
+# registry_state; конкретная причина (ошибка JSON) остаётся в логе.
+REGISTRY_CORRUPT_TEXT = ('реестр не читается — projects.json повреждён, записи '
+                         'заблокированы; копия файла: {path}')
+
 # R11: сколько ждать фоновые отчётные записи перед удалением файлов проекта.
 _REPORT_JOBS_WAIT_SEC = 30
 
@@ -877,9 +884,7 @@ class ProjectManager:
                     raise ValueError('неверная структура реестра')
                 snapshot = self._parse_registry_data(data)
             except (json.JSONDecodeError, TypeError, AttributeError, OSError, KeyError, ValueError) as exc:
-                self._registry_error = f'Повреждён projects.json: {exc}'
-                self._quarantine_corrupt_registry()
-                logger.error("%s", self._registry_error)
+                self._mark_registry_corrupt(exc)
                 if cached is not None:
                     # Файл, скорее всего, пишет другой процесс прямо сейчас.
                     # Пустой реестр здесь опасен: следующая запись затёрла бы
@@ -1055,6 +1060,17 @@ class ProjectManager:
             projects[pid] = project
             dropped = dropped or entry_dropped
         return _RegistrySnapshot(projects, quarantined, pending_deletions, dropped)
+
+    def _mark_registry_corrupt(self, exc: Exception) -> None:
+        """R4: зафиксировать повреждение projects.json один раз на изменение
+        причины. Карантинная копия — одна на процесс (_quarantine_corrupt_registry),
+        а в лог причина пишется только при переходе в повреждённое состояние,
+        а не на каждое чтение или попытку записи (подпункт из #111)."""
+        message = f'Повреждён projects.json: {exc}'
+        if message != self._registry_error:
+            self._registry_error = message
+            logger.warning("%s", message)
+        self._quarantine_corrupt_registry()
 
     def _quarantine_corrupt_registry(self) -> Path | None:
         """R4: копия повреждённого projects.json рядом с оригиналом.
@@ -1342,9 +1358,7 @@ class ProjectManager:
                     raise ValueError('неверная структура реестра')
                 self._parse_registry_data(data)
             except (json.JSONDecodeError, TypeError, AttributeError, KeyError, ValueError) as exc:
-                self._registry_error = f'Повреждён projects.json: {exc}'
-                self._quarantine_corrupt_registry()
-                logger.error("%s", self._registry_error)
+                self._mark_registry_corrupt(exc)
                 return REGISTRY_WRITE_BLOCKED_TEXT
         return None
 
@@ -1355,10 +1369,31 @@ class ProjectManager:
         self._load_registry()
         if not self._registry_unreadable:
             return None
-        reason = f'реестр не читается — {self._registry_error or "projects.json повреждён"}'
-        if self._registry_quarantine_path is not None:
-            reason += f' (копия файла: {self._registry_quarantine_path})'
-        return reason
+        path = str(self._registry_quarantine_path) if self._registry_quarantine_path is not None \
+            else 'не создана'
+        return REGISTRY_CORRUPT_TEXT.format(path=path)
+
+    def registry_state(self) -> dict:
+        """Состояние реестра projects.json одним словарём — для /ready и MCP,
+        чтобы повреждённый реестр выглядел как причина, а не как «проектов нет».
+
+        status — 'ok' (читается как реестр), 'corrupt' (projects.json повреждён,
+        записи заблокированы; чтение обслуживает последний валидный снимок или
+        сообщает, что реестр не читается), 'readonly' (этот экземпляр не владеет
+        каталогом данных и работает только на чтение). reason — текст причины
+        для человека, quarantine_path — путь карантинной копии (None, если её
+        нет), readonly — запись запрещена."""
+        quarantine = self.registry_quarantine_info()
+        if quarantine is not None:
+            path = quarantine.get('path')
+            reason = REGISTRY_CORRUPT_TEXT.format(path=path if path else 'не создана')
+            return {'status': 'corrupt', 'reason': reason,
+                    'quarantine_path': path, 'readonly': True}
+        if self.registry_readonly:
+            return {'status': 'readonly',
+                    'reason': self.registry_readonly_reason or REGISTRY_WRITE_BLOCKED_TEXT,
+                    'quarantine_path': None, 'readonly': True}
+        return {'status': 'ok', 'reason': '', 'quarantine_path': None, 'readonly': False}
 
     def registry_quarantine_info(self) -> dict | None:
         """R4: сведения о карантине повреждённого projects.json для баннера
