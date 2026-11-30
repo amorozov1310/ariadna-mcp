@@ -10,7 +10,7 @@ from .app import templates, get_pm, project_read_lease, registry_writable
 from ..core.project_manager import (PROJECT_GONE, ProjectFilesNotRemovedError,
                                      ReindexInProgressError, RegistryWriteBlocked,
                                      REGISTRY_WRITE_BLOCKED_TEXT)
-from ..core.source_delta import DeltaBusy
+from ..core.source_delta import SOURCE_BUSY_TEXT, DeltaBusy
 
 logger = logging.getLogger('ariadna')
 
@@ -252,6 +252,9 @@ async def reindex_project(request: Request, project_id: str, source_id: str | No
         if result.get('error') == REGISTRY_WRITE_BLOCKED_TEXT:
             # R6: единый отказ записи — один код и один текст.
             raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT)
+        if result.get('error') == SOURCE_BUSY_TEXT:
+            # Занятый источник — не ошибка сервера, тот же отказ 409 (R6).
+            raise HTTPException(409, SOURCE_BUSY_TEXT)
         # Проект могли удалить между проверкой выше и запуском.
         raise HTTPException(404 if project_id not in {p.id for p in pm.list_projects()} else 500,
                             f"Не удалось начать переиндексацию: {result['error']}")
@@ -329,10 +332,14 @@ async def update_source(
                 raise HTTPException(409, 'Выгрузка обновлена, но переиндексация уже выполняется; проверьте статус проекта')
             if result.get('error') == REGISTRY_WRITE_BLOCKED_TEXT:
                 raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT)
+            if result.get('error') == SOURCE_BUSY_TEXT:
+                raise HTTPException(409, SOURCE_BUSY_TEXT)
     except (RegistryWriteBlocked, TimeoutError) as e:
         raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
-    except DeltaBusy as e:
-        raise HTTPException(409, f'Источник занят другой операцией: {e}') from e
+    except DeltaBusy:
+        # Единый отказ «источник занят» (R6): тот же текст на всех маршрутах,
+        # без удвоения и без внутреннего текста исключения.
+        raise HTTPException(409, SOURCE_BUSY_TEXT) from None
     except ReindexInProgressError as e:
         raise HTTPException(409, f'Выгрузка не изменена: {e}') from e
     except (ValueError, KeyError) as e:
@@ -350,8 +357,9 @@ async def remove_source(project_id: str, source_id: str, next: str = Form('')):
         await run_in_threadpool(pm.remove_source, project_id, source_id)
     except (RegistryWriteBlocked, TimeoutError) as e:
         raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
-    except DeltaBusy as e:
-        raise HTTPException(409, f'Источник занят другой операцией: {e}') from e
+    except DeltaBusy:
+        # Единый отказ «источник занят» (R6): тот же текст, без удвоения.
+        raise HTTPException(409, SOURCE_BUSY_TEXT) from None
     except ReindexInProgressError as e:
         raise HTTPException(409, f"Нельзя удалить часть проекта: {e}")
     except (ValueError, KeyError) as e:

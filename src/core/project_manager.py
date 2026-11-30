@@ -2300,8 +2300,10 @@ class ProjectManager:
                 with self._source_transaction(workspace):
                     recovered = self._recover_source_delta(project_id, source.id, root, workspace,
                                                            lock_held=True)
-            except source_delta.DeltaBusy as exc:
-                raise source_delta.DeltaError(f"Нельзя восстановить источник {source.id}: операция занята") from exc
+            except source_delta.DeltaBusy:
+                # Занятый источник — не сбой: reindex_async превращает его в
+                # единый отказ 409 (R6, SOURCE_BUSY_TEXT), а не в 500.
+                raise
             if not recovered:
                 raise source_delta.DeltaError(f"Не удалось восстановить источник {source.id}; переиндексация остановлена")
 
@@ -2337,8 +2339,10 @@ class ProjectManager:
                         project_id, source_id,
                         self._source_file_root(project_id, source_id, source),
                         workspace, lock_held=True)
-            except source_delta.DeltaBusy as exc:
-                raise source_delta.DeltaError("Предыдущая операция с источником ещё выполняется") from exc
+            except source_delta.DeltaBusy:
+                # Занятый источник — единый отказ 409 (R6, SOURCE_BUSY_TEXT)
+                # на маршруте refresh, а не отдельный текст.
+                raise
             if not recovered:
                 raise source_delta.DeltaError("Не удалось восстановить предыдущую операцию с источником")
         project = self.get_project(project_id)
@@ -4061,6 +4065,13 @@ class ProjectManager:
             self._ensure_sources_recoverable(project_id)
             self._clear_index_error(project_id)
             self._mark_indexing(project_id)
+        except source_delta.DeltaBusy:
+            lock.release()
+            # Занятый источник — не ошибка сервера: единый отказ 409 (R6),
+            # одна строка в логе без трассировки.
+            logger.info("Переиндексация проекта %s не начата: источник занят", project_id)
+            return {'status': 'error', 'project_id': project_id,
+                    'error': source_delta.SOURCE_BUSY_TEXT}
         except Exception as e:
             lock.release()
             logger.exception("Не удалось начать переиндексацию проекта %s", project_id)

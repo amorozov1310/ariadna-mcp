@@ -19,7 +19,8 @@ from starlette.concurrency import run_in_threadpool
 
 from ..core.project_manager import (ReindexInProgressError, RegistryWriteBlocked,
                                      REGISTRY_WRITE_BLOCKED_TEXT)
-from ..core.source_delta import DeltaBusy, DeltaConflict, DeltaError, parse_manifest_json
+from ..core.source_delta import (SOURCE_BUSY_TEXT, DeltaBusy, DeltaConflict,
+                                 DeltaError, parse_manifest_json)
 from .app import get_pm, project_read_lease, registry_writable
 
 router = APIRouter()
@@ -58,6 +59,9 @@ async def _reindex_source(pm, project_id: str, source_id: str, wait: str,
                 ensure(project_id, source_id)
             except (RegistryWriteBlocked, TimeoutError) as e:
                 raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
+            except DeltaBusy:
+                # Занятый источник — единый отказ 409 (R6), тот же текст.
+                raise HTTPException(409, SOURCE_BUSY_TEXT) from None
             except DeltaError as e:
                 raise HTTPException(409, f'Выгрузка недоступна для переиндексации: {e}') from e
         result = pm.reindex_async(project_id, source_id=source_id)
@@ -70,6 +74,9 @@ async def _reindex_source(pm, project_id: str, source_id: str, wait: str,
     if result['status'] == 'error':
         if result.get('error') == REGISTRY_WRITE_BLOCKED_TEXT:
             raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT)
+        if result.get('error') == SOURCE_BUSY_TEXT:
+            # Занятый источник — не ошибка сервера, тот же отказ 409 (R6).
+            raise HTTPException(409, SOURCE_BUSY_TEXT)
         raise HTTPException(500, f"Не удалось начать переиндексацию: {result.get('error', '')}")
     body = {'project_id': project_id, 'source_id': source_id}
     if no_wait:
@@ -119,8 +126,9 @@ async def refresh_source(
                                     xml_archive_filename=xml_archive.filename)
         except (RegistryWriteBlocked, TimeoutError) as e:
             raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
-        except DeltaBusy as e:
-            raise HTTPException(409, f'Выгрузка не заменена: {e}') from e
+        except DeltaBusy:
+            # Единый отказ «источник занят» (R6): тот же текст, без префикса.
+            raise HTTPException(409, SOURCE_BUSY_TEXT) from None
         except ReindexInProgressError as e:
             raise HTTPException(409, f'Выгрузка не заменена: {e}') from e
         except (ValueError, KeyError) as e:
@@ -197,8 +205,9 @@ async def refresh_source_delta(request: Request, project_id: str, source_id: str
                                 str(form.get('base_version', '')), target)
     except DeltaConflict as e:
         raise HTTPException(409, str(e)) from e
-    except DeltaBusy as e:
-        raise HTTPException(409, str(e)) from e
+    except DeltaBusy:
+        # Единый отказ «источник занят» (R6): тот же текст, без префикса.
+        raise HTTPException(409, SOURCE_BUSY_TEXT) from None
     except ReindexInProgressError as e:
         raise HTTPException(409, f'Разница не применена: {e}') from e
     except (RegistryWriteBlocked, TimeoutError) as e:

@@ -18,6 +18,7 @@ from ..core.platform_help import KINDS, KIND_ALIASES, format_entry, is_method_ou
 from ..core.project_manager import (PROJECT_GONE, ProjectManager,
                                      ReindexInProgressError, REGISTRY_WRITE_BLOCKED_TEXT)
 from ..core.search import format_search_results, format_object_details
+from ..core.source_delta import SOURCE_BUSY_TEXT, DeltaBusy
 from . import semantic_search
 
 
@@ -721,6 +722,10 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
             if result['status'] == 'error':
                 if result.get('error') == REGISTRY_WRITE_BLOCKED_TEXT:
                     return f'Error: {REGISTRY_WRITE_BLOCKED_TEXT}'
+                if result.get('error') == SOURCE_BUSY_TEXT:
+                    # Занятый источник — обычный отказ (R6), без внутреннего
+                    # текста исключения.
+                    return f'Error: {SOURCE_BUSY_TEXT}'
                 return f"Error: не удалось начать переиндексацию '{project_id}': {result['error']}"
             if result['status'] == 'already_running':
                 return (
@@ -802,6 +807,9 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
             try:
                 pm.remove_source(project_id, target)
                 return f"Source '{target}' removed (files + indexed data wiped)."
+            except DeltaBusy:
+                # Занятый источник — обычный отказ (R6), без внутреннего текста.
+                return f'Error: {SOURCE_BUSY_TEXT}'
             except (ReindexInProgressError, ValueError, KeyError) as e:
                 return f"Error: {e}"
 
