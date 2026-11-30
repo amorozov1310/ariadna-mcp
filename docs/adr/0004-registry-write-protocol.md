@@ -51,7 +51,7 @@ MCP-сервер (`src/main.py:52-56`, `src/main.py:105-117`), поэтому п
 
 4. **Неатомарная замена файла через 9p.** На Windows Docker Desktop каталог
    `data/` виден контейнеру через 9p, где `os.replace` не атомарен, а
-   блокировки и WAL SQLite не работают (`AGENTS.md:125-135`,
+   блокировки и WAL SQLite не работают (AGENTS.md, раздел «Локальные особенности»,
    `src/core/project_manager.py:69-75`): читающий видит момент, когда файла
    нет. В Linux-контейнерах (SaaS, свой сервер на Linux) это ограничение
    не действует.
@@ -345,7 +345,7 @@ MCP-сервер (`src/main.py:52-56`, `src/main.py:105-117`), поэтому п
   исключается (ожидание появления файла и повторные чтения —
   `src/core/project_manager.py:339-353`).
 - **Docker Desktop на Windows (9p)**: атомарность замены и блокировки на
-  каталоге `data/` не гарантируются (`AGENTS.md:125-135`,
+  каталоге `data/` не гарантируются (AGENTS.md, раздел «Локальные особенности»,
   `src/core/project_manager.py:69-75`); в Linux-контейнерах гарантия
   действует.
 - **Смена прав доступа и владельца файла или каталога извне** — протокол не
@@ -430,7 +430,7 @@ MCP-сервер (`src/main.py:52-56`, `src/main.py:105-117`), поэтому п
 | R9 | Реализовано | `src/core/project_manager.py`, `get_project`, `_canonical_project_id` (PR #108) |
 | R10 | Реализовано | `src/core/project_manager.py`, `_copy_sqlite_integrity` |
 | R11 | Реализовано | `src/core/project_manager.py`, `_wait_bounded` |
-| R12 | Реализовано | `src/mcp_server/tools.py`, `remove_source`, `reindex` (PR #108) |
+| R12 | Реализовано | `src/core/project_manager.py` + `src/mcp_server/tools.py`, `remove_source`, `reindex` (PR #108) |
 
 Известные ограничения сверх R13 и мелкие находки — issue #107.
 
