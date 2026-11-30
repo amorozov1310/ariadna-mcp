@@ -1,6 +1,6 @@
 # ADR 0004. Протокол записи реестра проектов
 
-Статус: принято, 2026-11-28; реализовано частично — PR #104 (`a4f550d`), см. «Состояние реализации».
+Статус: принято, 2026-11-28; реализовано — см. «Состояние реализации».
 
 ## Контекст
 
@@ -415,22 +415,22 @@ MCP-сервер (`src/main.py:52-56`, `src/main.py:105-117`), поэтому п
 
 ## Состояние реализации
 
-Реализовано в PR #104 (merge `a4f550d`); реализация — частично, см. ниже.
+Реализовано (PR #104, #108, #111, #113), см. ниже.
 
 | Правило | Состояние | Где |
 |---|---|---|
 | R1 | Реализовано | Пожизненный межпроцессный замок `.projects.lock` на каталог `data/`; второй процесс — режим только чтение |
 | R2 | Реализовано | `src/core/project_manager.py`, `_mutate_registry` |
 | R3 | Реализовано | `src/core/project_manager.py`, `_mutate_registry` |
-| R4 | Не реализовано (карантин) | issue #106 |
+| R4 | Реализовано | `src/core/project_manager.py`, `_quarantine_corrupt_registry`, `registry_quarantine_info`; баннер — `src/web/templates/base.html` (PR #111) |
 | R5 | Реализовано | `src/core/project_manager.py`, `_source_transaction` |
 | R6 | Реализовано | Единый отказ 409 на всех маршрутах записи |
 | R7 | Реализовано | `src/core/project_manager.py`, `_mutate_registry` |
 | R8 | Реализовано | `src/core/project_manager.py`, `_remove_source`, `_delete_project_locked`, `_recover_deletion_reserves` |
-| R9 | Не реализовано (канонический ID) | issue #106 |
+| R9 | Реализовано | `src/core/project_manager.py`, `get_project`, `_canonical_project_id` (PR #108) |
 | R10 | Реализовано | `src/core/project_manager.py`, `_copy_sqlite_integrity` |
 | R11 | Реализовано | `src/core/project_manager.py`, `_wait_bounded` |
-| R12 | Не реализовано (контракт агента) | issue #106 |
+| R12 | Реализовано | `src/mcp_server/tools.py`, `remove_source`, `reindex` (PR #108) |
 
 Известные ограничения сверх R13 и мелкие находки — issue #107.
 
