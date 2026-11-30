@@ -272,9 +272,9 @@ def test_close_all_waits_for_existing_reader_lease():
         retiring = threading.Event()
         original = reader.close
 
-        def marked_close():
+        def marked_close(timeout=None):
             retiring.set()
-            original()
+            original(timeout=timeout)
 
         reader.close = marked_close
         closer = threading.Thread(target=pm.close_all)

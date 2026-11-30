@@ -152,12 +152,13 @@ def test_updating_one_source_keeps_other_sources(pm):
 
 def test_structurally_invalid_registry_blocks_reindex(pm):
     """(в) R3: валидный JSON с невалидной записью проекта — reindex отклоняется
-    тем же валидатором, что и чтение; байты файла не меняются."""
+    тем же валидатором, что и чтение; байты файла не меняются. При валидном
+    кэше чтение обслуживает его без пометки повреждения (приёмка #116)."""
     disk = json.loads(pm.registry_path.read_bytes())
     disk['projects']['other'] = {}
     broken = json.dumps(disk).encode('utf-8')
     pm.registry_path.write_bytes(broken)
-    assert [p.id for p in pm.list_projects()] == ['p'] and pm._registry_error
+    assert [p.id for p in pm.list_projects()] == ['p'] and pm._registry_error is None
     with pytest.raises(RegistryWriteBlocked):
         pm.reindex('p')
     assert pm.registry_path.read_bytes() == broken
