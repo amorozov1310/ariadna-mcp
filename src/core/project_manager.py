@@ -177,6 +177,11 @@ _REPORT_JOBS_WAIT_SEC = 30
 # ожидание всегда с этим пределом (см. _wait_bounded).
 _DB_OPEN_WAIT_SEC = 5
 
+# R11: сколько ждать активный запрос читателя при закрытии индекса в close_all
+# (аренда чтения). По истечении — строка в лог с именем индекса, соединение
+# не закрывается, закрытие продолжается.
+_READER_CLOSE_WAIT_SEC = 30
+
 # R5/R11: ожидание освобождения замка переиндексации в очереди схемы — опрос
 # не чаще _REINDEX_LOCK_POLL_SEC с общим пределом _REINDEX_LOCK_WAIT_SEC (как у
 # _join_bounded для переиндексации). Голый lock.acquire() прерывать нельзя,
@@ -4652,7 +4657,9 @@ class ProjectManager:
                 self._db_overflow.clear()
                 databases = list(self._db_instances)
             for db in databases:
-                db.retire()
+                # R11: ожидание активного запроса читателя ограничено — по
+                # истечении имя индекса пишется в лог, соединение не закрывается.
+                db.retire(timeout=_READER_CLOSE_WAIT_SEC)
         finally:
             with self._base_diff_lock:
                 self._closing_platform_workers = False

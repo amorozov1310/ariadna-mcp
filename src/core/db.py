@@ -6,6 +6,7 @@ multi-source projects (base config + extensions).
 
 import sqlite3
 import os
+import logging
 import threading
 import time
 import zlib
@@ -15,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 
 from .fs_safety import remove_path_safely
+
+logger = logging.getLogger('ariadna')
 
 READER_IDLE_SEC = float(os.environ.get('ARIADNA_READER_IDLE_SEC', '60'))
 
@@ -517,12 +520,27 @@ class _ReaderConnection:
         with self._lock:
             self._closed = True
 
-    def close(self) -> None:
+    def close(self, timeout: float | None = None) -> bool:
+        """Закрыть соединение, дождавшись активных запросов (аренда чтения).
+
+        timeout — предел ожидания активных запросов (R11); None — ждать без
+        предела. По истечении соединение не закрывается, чтобы не оборвать
+        идущий на другом потоке запрос (на Windows это оставило бы файл
+        индекса занятым), и возвращается False.
+        """
         with self._idle:
             self._closed = True
+            deadline = None if timeout is None else time.monotonic() + timeout
             while self._active:
-                self._idle.wait()
+                if deadline is None:
+                    self._idle.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._idle.wait(timeout=remaining)
             self._conn.close()          # повторный close() sqlite3 безвреден
+            return True
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
@@ -882,22 +900,26 @@ class Database:
                 pass
         self.conn.commit()
 
-    def retire(self):
+    def retire(self, timeout: float | None = None):
         """Закрыть навсегда: файл индекса удаляется. В отличие от close(),
         read_conn потом не открывает новые соединения, а бросает
         OperationalError."""
         with self._readers_lock:
             self._retired = True
-        self.close()
+        self.close(timeout=timeout)
 
-    def close(self):
+    def close(self, timeout: float | None = None):
         if self.conn:
             self.conn.close()
             self.conn = None
-        self.close_readers()
+        self.close_readers(timeout=timeout)
 
-    def close_readers(self):
-        """Закрыть все читатели этого индекса и сбросить их поколение."""
+    def close_readers(self, timeout: float | None = None):
+        """Закрыть все читатели этого индекса и сбросить их поколение.
+
+        timeout — предел ожидания активного запроса каждого читателя (R11);
+        по истечении соединение не закрывается, а имя индекса пишется в лог.
+        """
         # Читающие соединения всех потоков: открыты с check_same_thread=False,
         # поэтому закрывать их отсюда можно. Их потоки при следующем
         # read_conn увидят новое поколение и откроют соединение заново.
@@ -911,7 +933,12 @@ class Database:
             reader.refuse_new()
         for reader in readers:
             try:
-                reader.close()
+                if not reader.close(timeout=timeout):
+                    # R11: активный запрос не завершился — в лог имя индекса,
+                    # соединение оставлено открытым (закрыть его посреди запроса
+                    # на другом потоке нельзя).
+                    logger.error("Читатель индекса %s не завершил запрос за %.0f с — "
+                                 "соединение не закрыто", self.db_path, timeout)
             except sqlite3.Error:
                 pass
         self._local.conn = None
