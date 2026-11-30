@@ -177,6 +177,13 @@ _REPORT_JOBS_WAIT_SEC = 30
 # ожидание всегда с этим пределом (см. _wait_bounded).
 _DB_OPEN_WAIT_SEC = 5
 
+# R5/R11: ожидание освобождения замка переиндексации в очереди схемы — опрос
+# не чаще _REINDEX_LOCK_POLL_SEC с общим пределом _REINDEX_LOCK_WAIT_SEC (как у
+# _join_bounded для переиндексации). Голый lock.acquire() прерывать нельзя,
+# поэтому ожидание — через опрос lock.locked() (см. _wait_lock_free).
+_REINDEX_LOCK_WAIT_SEC = 120
+_REINDEX_LOCK_POLL_SEC = 0.05
+
 
 def _close_lock_handle(handle) -> None:
     """Закрыть дескриптор файла межпроцессного замка: на Windows это fd из
@@ -2895,11 +2902,11 @@ class ProjectManager:
                 if result['status'] == 'already_running':
                     # The in-flight synchronous/asynchronous reindex claimed
                     # the stale index and already owns the rebuild.
-                    lock.acquire()
-                    lock.release()
+                    self._wait_lock_free(lock, _REINDEX_LOCK_WAIT_SEC,
+                                         f'переиндексация схемы {project_id}')
                 elif result['status'] == 'started':
-                    lock.acquire()
-                    lock.release()
+                    self._wait_lock_free(lock, _REINDEX_LOCK_WAIT_SEC,
+                                         f'переиндексация схемы {project_id}')
                 elif result['status'] == 'error':
                     logger.error('Не удалось поставить на переиндексацию %s: %s',
                                  project_id, result.get('error', 'неизвестная ошибка'))
@@ -4560,6 +4567,25 @@ class ProjectManager:
         закрытие продолжается, а не делает вид, что поток завершён."""
         for thread in threads:
             self._wait_bounded(thread, timeout, what)
+
+    def _wait_lock_free(self, lock: threading.Lock, timeout: float, what: str) -> bool:
+        """Ограниченное ожидание освобождения замка переиндексации (R5/R11).
+
+        Голый lock.acquire() без таймаута прервать нельзя, поэтому ожидание —
+        через опрос lock.locked() не чаще _REINDEX_LOCK_POLL_SEC с общим
+        пределом. Сам замок берётся в одной точке (reindex/reindex_async);
+        здесь — только ожидание, что он освободился. По истечении — в лог
+        описание (имя/проект) и False: очередь схемы продолжает работу, а не
+        блокируется навсегда.
+        """
+        deadline = time.monotonic() + timeout
+        while lock.locked():
+            if time.monotonic() >= deadline:
+                logger.error("Замок переиндексации не освободился за %.0f с (%s) — "
+                             "продолжение с ошибкой", timeout, what)
+                return False
+            time.sleep(_REINDEX_LOCK_POLL_SEC)
+        return True
 
     def close_all(self):
         """Close all open database connections."""

@@ -226,3 +226,52 @@ def test_queue_enqueue_at_worker_exit_starts_a_new_worker(tmp_path, monkeypatch)
     finally:
         release_worker.set()
         manager.close_all()
+
+
+def test_wait_lock_free_is_bounded(tmp_path, monkeypatch, caplog):
+    """_wait_lock_free не ждёт вечно: по истечении — ошибка в лог и False."""
+    import logging
+    import src.core.project_manager as project_manager
+
+    pm = ProjectManager(str(tmp_path))
+    lock = pm._reindex_lock('p')
+    lock.acquire()
+    monkeypatch.setattr(project_manager, '_REINDEX_LOCK_POLL_SEC', 0.01)
+    try:
+        with caplog.at_level(logging.ERROR, logger='ariadna'):
+            started = time.monotonic()
+            assert pm._wait_lock_free(lock, 0.1, 'переиндексация схемы p') is False
+            assert time.monotonic() - started < 0.5
+        assert any('не освободился' in (r.getMessage() or '') for r in caplog.records)
+    finally:
+        lock.release()
+        pm.close_all()
+
+
+def test_schema_worker_does_not_block_forever_on_reindex_lock(tmp_path, monkeypatch, caplog):
+    """Очередь схемы не блокируется навсегда на занятом замке переиндексации:
+    по истечении предела — ошибка в лог и переход к следующему элементу
+    (issue #107, п.6)."""
+    import logging
+    import src.core.project_manager as project_manager
+
+    manager = ProjectManager(str(tmp_path))
+    manager.create_project('p', 'Project')
+    # Замок переиндексации занят «чужим» прогоном, который не завершается.
+    lock = manager._reindex_lock('p')
+    lock.acquire()
+    manager._schema_reindex_pending.add('p')
+    manager._schema_reindex_queue.put('p')
+    monkeypatch.setattr(manager, 'reindex_async',
+                        lambda project_id, source_id=None: {'status': 'already_running',
+                                                            'project_id': project_id})
+    monkeypatch.setattr(project_manager, '_REINDEX_LOCK_WAIT_SEC', 0.1)
+    monkeypatch.setattr(project_manager, '_REINDEX_LOCK_POLL_SEC', 0.01)
+    try:
+        with caplog.at_level(logging.ERROR, logger='ariadna'):
+            manager._run_schema_reindex_queue()
+        assert not manager._schema_reindex_pending
+        assert any('не освободился' in (r.getMessage() or '') for r in caplog.records)
+    finally:
+        lock.release()
+        manager.close_all()
