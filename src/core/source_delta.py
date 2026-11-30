@@ -43,6 +43,12 @@ class DeltaBusy(DeltaError):
     """Журнал источника сейчас используется другим процессом сервера."""
 
 
+# Единый текст отказа «источник занят» (R6, issue #107 п.4): HTTP 409 в Web
+# UI, isError в MCP — один и тот же текст на всех маршрутах записи, без
+# удвоения и без внутреннего текста исключения. Причина занятости — в логе.
+SOURCE_BUSY_TEXT = "Источник занят другой операцией: дождитесь завершения текущей и повторите."
+
+
 @contextlib.contextmanager
 def transaction_lock(workspace: Path, *, blocking: bool = False):
     """Межпроцессная блокировка восстановления и изменения выгрузки."""
@@ -68,13 +74,13 @@ def transaction_lock(workspace: Path, *, blocking: bool = False):
             try:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
             except OSError as exc:
-                raise DeltaBusy("Источник занят другой операцией") from exc
+                raise DeltaBusy(SOURCE_BUSY_TEXT) from exc
         else:
             import fcntl
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             except BlockingIOError as exc:
-                raise DeltaBusy("Источник занят другой операцией") from exc
+                raise DeltaBusy(SOURCE_BUSY_TEXT) from exc
         try:
             yield
         finally:
