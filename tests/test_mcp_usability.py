@@ -129,6 +129,35 @@ def test_search_procedures_exact_name_first():
             pm.close_all()
 
 
+def test_search_procedures_pagination_across_exact_and_like():
+    """Страница с offset, перешагивающим блок точных совпадений, отдаёт те же
+    строки в том же порядке, что и сплошная выдача (issue #120: точные
+    совпадения выбираются отдельным запросом по индексу — порядок выдачи
+    и постраничность не меняются)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pm = _pm_with_xml_project(tmpdir)
+        try:
+            db = pm.get_db('p1')
+            # Точные совпадения — «ЗначениеРеквизитаОбъекта» в двух модулях;
+            # с суффиксом АААА — уже LIKE-совпадение.
+            db.conn.execute(
+                "INSERT INTO procedures (module_id, name, kind, name_cf) "
+                "SELECT id, 'ЗначениеРеквизитаОбъектаАААА', 'Функция', "
+                "'значениереквизитаобъектааааа' FROM modules LIMIT 1")
+            db.conn.commit()
+            engine = pm.get_search('p1')
+            full = [(r['module_name'], r['name']) for r in
+                    engine.search_procedures('ЗначениеРеквизитаОбъекта', limit=50)]
+            assert any(k[1] == 'ЗначениеРеквизитаОбъекта' for k in full)
+            assert any(k[1] == 'ЗначениеРеквизитаОбъектаАААА' for k in full)
+            for offset in range(len(full) + 1):
+                page = [(r['module_name'], r['name']) for r in engine.search_procedures(
+                    'ЗначениеРеквизитаОбъекта', limit=7, offset=offset)]
+                assert page == full[offset:offset + 7], offset
+        finally:
+            pm.close_all()
+
+
 def test_search_procedures_uppercase_cyrillic_query_finds_mixed_case():
     """Защита при переносе casefold параметра из SQL в Python (Б3): запрос
     в ВЕРХНЕМ регистре и фильтр модуля в нижнем находят процедуру в
