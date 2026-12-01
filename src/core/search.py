@@ -831,38 +831,72 @@ class SearchEngine:
         Параметры приводятся через casefold в Python до SQL: casefold(?) в
         запросе вызывал Python-функцию на каждой из ~500 тыс. строк и
         утраивал время вызова на индексе крупной конфигурации (scripts/bench_search_procedures.py).
+
+        Без exact LIKE-условие по имени заставляет SQLite сканировать все
+        процедуры (сотни тысяч строк) и сортировать совпадения — на это
+        уходит почти всё время вызова (issue #120). Точные совпадения
+        выбираются отдельно по idx_proc_name_cf: порядок выдачи тот же
+        (сначала точное имя, затем LIKE-совпадения, внутри группы — по
+        модулю и имени), поэтому ответ не меняется, а запросы с частым
+        именем («ПриСозданииНаСервере») не платят за полный просмотр.
         """
         conn = self.db.read_conn()
         query_cf = query.casefold()
-        conditions = ["p.name_cf = ?" if exact else "p.name_cf LIKE '%' || ? || '%'"]
-        params: list = [query_cf]
+        if limit <= 0:
+            return []
+        need = offset + limit
 
+        extra_conds = []
+        extra_params: list = []
         if module_filter:
             module_cf = module_filter.casefold()
             if exact:
-                conditions.append("m.name_cf IN (?, ?)")
-                params.extend([module_cf, f'общиймодуль.{module_cf}.модуль'])
+                extra_conds.append("m.name_cf IN (?, ?)")
+                extra_params.extend([module_cf, f'общиймодуль.{module_cf}.модуль'])
             else:
-                conditions.append("m.name_cf LIKE '%' || ? || '%'")
-                params.append(module_cf)
+                extra_conds.append("m.name_cf LIKE '%' || ? || '%'")
+                extra_params.append(module_cf)
         if export_only:
-            conditions.append("p.is_export = 1")
+            extra_conds.append("p.is_export = 1")
         if source_id:
-            conditions.append("m.source_id = ?")
-            params.append(source_id)
+            extra_conds.append("m.source_id = ?")
+            extra_params.append(source_id)
+        extra = (' AND ' + ' AND '.join(extra_conds)) if extra_conds else ''
 
-        where = ' AND '.join(conditions)
-        params.extend([query_cf, limit, offset])
+        columns = ("p.name, p.kind, p.is_export, p.directive, p.start_line, p.end_line, "
+                   "p.params, p.signature, m.name as module_name, m.module_type, m.source_id")
 
-        rows = conn.execute(f"""
-            SELECT p.name, p.kind, p.is_export, p.directive, p.start_line, p.end_line,
-                   p.params, p.signature, m.name as module_name, m.module_type,
-                   m.source_id
-            FROM procedures p JOIN modules m ON m.id = p.module_id
-            WHERE {where}
-            ORDER BY CASE WHEN p.name_cf = ? THEN 0 ELSE 1 END,
-                     m.name, p.name LIMIT ? OFFSET ?""", params).fetchall()
-        return self._attach_source_labels([dict(r) for r in rows])
+        exact_rows: list = []
+        if not exact:
+            # Точные совпадения — по индексу; они идут первыми в выдаче, и
+            # если их уже достаточно, LIKE-просмотр не нужен вовсе.
+            exact_rows = conn.execute(
+                f"""SELECT {columns}
+                    FROM procedures p JOIN modules m ON m.id = p.module_id
+                    WHERE p.name_cf = ?{extra}
+                    ORDER BY m.name, p.name LIMIT ?""",
+                [query_cf] + extra_params + [need]).fetchall()
+            if len(exact_rows) >= need:
+                return self._attach_source_labels(
+                    [dict(r) for r in exact_rows[offset:offset + limit]])
+
+        taken = exact_rows[offset:] if offset < len(exact_rows) else []
+        remaining = limit - len(taken)
+        skip = max(0, offset - len(exact_rows))
+        conds = ["p.name_cf = ?" if exact else "p.name_cf LIKE '%' || ? || '%'"] + extra_conds
+        params: list = [query_cf] + extra_params
+        if not exact:
+            # Вторая часть выдачи — только не-точные совпадения: точные уже взяты.
+            conds.append("p.name_cf != ?")
+            params.append(query_cf)
+        where = ' AND '.join(conds)
+        params.extend([remaining, skip])
+        rows = conn.execute(
+            f"""SELECT {columns}
+                FROM procedures p JOIN modules m ON m.id = p.module_id
+                WHERE {where}
+                ORDER BY m.name, p.name LIMIT ? OFFSET ?""", params).fetchall()
+        return self._attach_source_labels([dict(r) for r in taken] + [dict(r) for r in rows])
 
     def get_module_outline(self, module_name: str,
                             source_id: str | None = None) -> dict | None:
