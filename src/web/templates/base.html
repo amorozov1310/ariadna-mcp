@@ -108,7 +108,7 @@
 <div class="menu-note">{{ auth_user.name }} · {{ auth_user.role|role }}</div>
 <hr>
 {% endif %}
-{% if can_admin %}
+{% if can_admin and not (auth_user and auth_user.projects) %}
 <a class="menu-item" href="/admin/tokens">{{ icon('key') }} Доступ и токены</a>
 <a class="menu-item" href="/admin/platform-help">{{ icon('file-text') }} Справка платформы</a>
 <a class="menu-item" href="/admin/license">{{ icon('file-text') }} Лицензия</a>
@@ -177,7 +177,7 @@
                 <span class="visually-hidden">— {{ state_label.get(p.status, p.status) }}</span>
             </a>
             {% endfor %}
-            {% if can_admin %}
+            {% if can_admin and not (auth_user and auth_user.projects) %}
             <hr>
             <a href="/projects/new">+ Создать проект</a>
             {% endif %}
@@ -237,7 +237,7 @@
     </div>
     {% elif nav_section != 'license' and not network_license_valid() %}
     <div class="notice">
-        <div>Локальный режим. {% if can_admin %}<a href="/admin/license">Лицензия для доступа из сети</a>{% endif %}</div>
+        <div>Локальный режим. {% if can_admin and not (auth_user and auth_user.projects) %}<a href="/admin/license">Лицензия для доступа из сети</a>{% endif %}</div>
     </div>
     {% endif %}
     {% block content %}{% endblock %}

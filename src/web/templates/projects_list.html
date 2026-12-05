@@ -21,7 +21,7 @@
 
 {% block content %}
 {% set auth_user = request.state.user if request.state.user is defined else none %}
-{% set can_admin = not auth_user or auth_user.role == 'admin' %}
+{% set can_admin = (not auth_user or auth_user.role == 'admin') and not (auth_user and auth_user.projects) %}
 <div class="page-header">
     <h1 class="page-title">Проекты</h1>
     {% if can_admin and projects %}

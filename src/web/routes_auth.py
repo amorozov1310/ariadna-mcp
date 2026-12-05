@@ -37,6 +37,13 @@ _ADMIN_POST = re.compile(r'^/api/(projects$|projects/[^/]+/(update|delete|compar
                          r'|projects/[^/]+/sources(/[^/]+/(update|delete))?$|admin/)')
 _ADMIN_GET = re.compile(r'^/(projects/new$|(?:api/)?admin(/|$))')
 
+# Действия уровня всего сервера — только администратору без привязки к
+# проектам: создание проектов, токены, лицензия, справка платформы.
+_SERVER_ADMIN_POST = re.compile(r'^/api/(projects$|admin/)')
+_SERVER_ADMIN_GET = _ADMIN_GET
+# Проект в пути: /projects/<id>…, /api/projects/<id>… (кроме формы создания).
+_PROJECT_PATH = re.compile(r'^/(?:api/)?projects/([^/]+)(?:/|$)')
+
 _stores: dict[str, TokenStore] = {}  # резерв для запуска Web UI без main.py
 _DELTA_ROUTE = re.compile(r'^/api/projects/[^/]+/sources/[^/]+/delta$')
 
@@ -132,7 +139,30 @@ async def auth_middleware(request: Request, call_next):
             return JSONResponse({'detail': reason}, status_code=403)
         from .app import http_exception_handler
         return await http_exception_handler(request, HTTPException(403, reason))
-    admin_only = (_ADMIN_POST.match(path) if request.method == 'POST' else _ADMIN_GET.match(path))
+    # Токен с привязкой к проектам: чужой проект — 404, как несуществующий.
+    if user.scoped:
+        found = _PROJECT_PATH.match(path)
+        if found and found.group(1) != 'new' and not user.can_see(found.group(1)):
+            if _wants_json(request):
+                return JSONResponse({'detail': f'проект {found.group(1)} не найден'},
+                                    status_code=404)
+            from .app import http_exception_handler
+            return await http_exception_handler(
+                request, HTTPException(404, f"Проект «{found.group(1)}» не найден"))
+        server_wide = (_SERVER_ADMIN_POST.match(path) if request.method in ('POST', 'DELETE')
+                       else _SERVER_ADMIN_GET.match(path))
+        if server_wide:
+            message = ('Это действие уровня всего сервера — оно доступно только администратору '
+                       'без привязки к проектам.')
+            if _wants_json(request):
+                return JSONResponse({'detail': message}, status_code=403)
+            from .app import http_exception_handler
+            return await http_exception_handler(request, HTTPException(403, message))
+    # DELETE — то же, что POST …/delete: действие администратора.
+    admin_only = (_ADMIN_POST.match(path) if request.method in ('POST', 'DELETE')
+                  else _ADMIN_GET.match(path))
+    if request.method == 'DELETE' and re.match(r'^/api/projects/[^/]+$', path):
+        admin_only = True
     if admin_only and user.role != 'admin':
         if _wants_json(request):
             return JSONResponse({'detail': 'Только для администратора'}, status_code=403)
@@ -180,6 +210,7 @@ def tokens_page(request: Request, created: str = '', first: str = '', error: str
     resp = templates.TemplateResponse(name='tokens.html', request=request, context={
         'tokens': store.list(), 'roles': ROLES, 'error': error,
         'limit': store.limit(), 'license': store.license.state(),
+        'project_options': get_pm().list_projects(),
         'enabled': store.enabled(), 'me': current_user(request),
         'new_token': new_token if new_info else '', 'new_info': new_info, 'first': bool(first),
         # Шаг «Включить вход по токенам» — экран с последствиями перед первым токеном.
@@ -190,13 +221,16 @@ def tokens_page(request: Request, created: str = '', first: str = '', error: str
 
 
 @router.post('/api/admin/tokens', response_class=HTMLResponse)
-def create_token(request: Request, name: str = Form(''), role: str = Form('user')):
+def create_token(request: Request, name: str = Form(''), role: str = Form('user'),
+                 projects: list[str] = Form(default=[])):
     store = tokens()
     first = not store.enabled()
     try:
         # Первый токен включает авторизацию — он всегда администраторский,
         # иначе сервер закрылся бы от собственного владельца.
-        info, token = store.create(name, 'admin' if first else role)
+        # Привязка к проектам — необязательна; у первого токена её нет.
+        info, token = store.create(name, 'admin' if first else role,
+                                   None if first else (projects or None))
     except ValueError as e:
         return RedirectResponse(f'/admin/tokens?error={quote(str(e))}', status_code=303)
     # Токен показывается один раз: переход на страницу токенов (обновление

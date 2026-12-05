@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Request, UploadFile, File, Form, HTTPExc
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from .app import templates, get_pm, project_read_lease, registry_writable
+from .app import templates, get_pm, project_read_lease, registry_writable, visible_projects
 from ..core.project_manager import (PROJECT_GONE, ProjectFilesNotRemovedError,
                                      ReindexInProgressError, RegistryWriteBlocked,
                                      REGISTRY_WRITE_BLOCKED_TEXT)
@@ -20,7 +20,7 @@ router = APIRouter()
 @router.get("/", response_class=HTMLResponse)
 def projects_list(request: Request):
     pm = get_pm()
-    projects = pm.list_projects()
+    projects = visible_projects(request, pm.list_projects())
     return templates.TemplateResponse(name="projects_list.html", request=request, context={
         "projects": projects,
     })

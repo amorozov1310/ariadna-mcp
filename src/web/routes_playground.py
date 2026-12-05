@@ -27,7 +27,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..core.project_manager import PROJECT_GONE
 from ..mcp_server.tools import execute_tool, is_error_text
-from .app import templates, get_pm, project_read_lease, registry_writable
+from .app import templates, get_pm, project_read_lease, registry_writable, request_user
 
 logger = logging.getLogger('ariadna')
 
@@ -227,7 +227,9 @@ async def playground_execute(request: Request, project_id: str):
             args, result_text = None, 'Error: Удаление источника — только для администратора (роль admin)'
         if args is not None:
             try:
-                result_text = await run_in_threadpool(execute_tool, pm, tool_name, args)
+                user = request_user(request)
+                scope = user.allowed_projects() if user is not None else None
+                result_text = await run_in_threadpool(execute_tool, pm, tool_name, args, scope)
             except PROJECT_GONE:
                 raise          # проект удалён во время запроса — 404 (app.py)
             except Exception as e:
