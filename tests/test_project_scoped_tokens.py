@@ -349,3 +349,53 @@ def test_web_foreign_404_page_does_not_leak_project(web):
     assert foreign.text.replace('beta', 'zzzz') == missing.text
     # Администратор без привязки видит имя в оболочке как раньше.
     assert 'Омега' in client.get('/projects/beta', headers=h['admin']).text
+
+
+# ------------------------------------------------------------ MCP по HTTP
+
+def test_mcp_over_http_applies_token_scope(monkeypatch):
+    """Сквозная проверка: привязка доходит от MCPAuthMiddleware до инструментов."""
+    pytest.importorskip('mcp.server.mcpserver')
+    from fastapi.testclient import TestClient
+    from src.auth import MCPAuthMiddleware
+    from src.mcp_server.server import create_mcp_server
+    from src.security import mcp_transport_security
+    from tests.test_auth import _INIT, _MCP, _rpc
+    monkeypatch.delenv('MCP_ALLOWED_HOSTS', raising=False)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pm = ProjectManager(tmpdir)
+        pm.create_project('alpha', 'alpha')
+        pm.create_project('beta', 'beta')
+        install_team_license(monkeypatch, tmpdir)
+        store = TokenStore(tmpdir)
+        _, admin = store.create('Админ', 'admin')
+        _, scoped = store.create('Клиент', 'user', ['alpha'])
+        try:
+            mcp = create_mcp_server(pm)
+            app = MCPAuthMiddleware(mcp.streamable_http_app(
+                host='0.0.0.0', transport_security=mcp_transport_security()), store)
+            with TestClient(app) as client:
+                def call(token, name, args):
+                    h = {**_MCP, 'Authorization': f'Bearer {token}'}
+                    resp = client.post('/mcp', json=_INIT, headers=h)
+                    assert resp.status_code == 200, resp.text
+                    if resp.headers.get('mcp-session-id'):
+                        h['mcp-session-id'] = resp.headers['mcp-session-id']
+                    client.post('/mcp', json={'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+                                headers=h)
+                    _, msg = _rpc(client, h, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+                                              'params': {'name': name, 'arguments': args}})
+                    return msg['result']['content'][0]['text']
+
+                listed = call(scoped, 'list_projects', {})
+                assert 'alpha' in listed and 'beta' not in listed
+                foreign = call(scoped, 'get_index_status', {'project_id': 'beta'})
+                missing = call(scoped, 'get_index_status', {'project_id': 'zzzz'})
+                assert foreign == missing.replace('zzzz', 'beta')
+                assert 'beta' not in foreign.split('Available:')[1]
+                # без project_id — единственный видимый проект, а не ошибка выбора
+                assert 'not found' not in call(scoped, 'get_index_status', {})
+                both = call(admin, 'list_projects', {})
+                assert 'alpha' in both and 'beta' in both
+        finally:
+            pm.close_all()
