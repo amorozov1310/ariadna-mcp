@@ -41,6 +41,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .core.fsretry import replace_with_retry
+from .core.project_manager import _validate_project_id
 from .license import LicenseStore
 
 logger = logging.getLogger('ariadna')
@@ -153,6 +154,63 @@ class TokenInfo:
     hash: str
     created_at: str
     last_used: str = ''
+    # Привязка к проектам (id проектов). None — токен видит все проекты, как
+    # раньше; непустой список — только перечисленные. Пустой список при чтении
+    # равен отсутствию поля. Неизвестные id допустимы: проект могут создать
+    # позже или удалить — такой id просто ничему не соответствует.
+    projects: list[str] | None = None
+
+    def allowed_projects(self) -> frozenset[str] | None:
+        """Привязка как множество id в casefold или None — без ограничений."""
+        if not self.projects:
+            return None
+        return frozenset(p.casefold() for p in self.projects)
+
+    @property
+    def scoped(self) -> bool:
+        return bool(self.projects)
+
+    def can_see(self, project_id: str) -> bool:
+        allowed = self.allowed_projects()
+        return allowed is None or (project_id or '').casefold() in allowed
+
+    def visible_projects(self, all_projects):
+        """Оставить из `all_projects` (объекты с `.id`) видимые токену."""
+        return [p for p in all_projects if self.can_see(p.id)]
+
+
+MAX_TOKEN_PROJECTS = 100
+
+
+def normalize_projects(value) -> list[str] | None:
+    """Проверить привязку к проектам: None/пусто → None, иначе список
+    непустых корректных id без повторов (регистр не различается). Бросает
+    ValueError."""
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError('поле projects должно быть списком id проектов')
+    if len(value) > MAX_TOKEN_PROJECTS:
+        raise ValueError(f'в привязке к проектам не больше {MAX_TOKEN_PROJECTS} id')
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or item != item.strip():
+            raise ValueError('id проекта в привязке должен быть непустой строкой')
+        _validate_project_id(item, allow_reserved=True, allow_legacy_length=True)
+        if item.casefold() not in seen:
+            seen.add(item.casefold())
+            result.append(item)
+    return result or None
+
+
+def _dump(info: TokenInfo) -> dict:
+    """Запись для tokens.json; без привязки поле `projects` не пишется — файл
+    остаётся таким же, как до появления привязки."""
+    data = asdict(info)
+    if not info.projects:
+        del data['projects']
+    return data
 
 
 def _hash(token: str) -> str:
@@ -283,13 +341,14 @@ class TokenStore:
             for item in raw:
                 if not isinstance(item, dict):
                     raise ValueError('запись токена должна быть объектом')
-                values = {k: item.get(k, '') for k in TokenInfo.__dataclass_fields__}
+                values = {k: item.get(k, '') for k in TokenInfo.__dataclass_fields__
+                          if k != 'projects'}
                 if (not all(isinstance(v, str) for v in values.values())
                         or not values['id'] or values['role'] not in ROLES
                         or len(values['hash']) != 64
                         or any(c not in '0123456789abcdef' for c in values['hash'])):
                     raise ValueError('некорректная запись токена')
-                info = TokenInfo(**values)
+                info = TokenInfo(**values, projects=normalize_projects(item.get('projects')))
                 if info.id in tokens or info.hash in {t.hash for t in tokens.values()}:
                     raise ValueError('повторяется id или хэш токена')
                 tokens[info.id] = info
@@ -400,7 +459,7 @@ class TokenStore:
     def _save(self, tokens: dict[str, TokenInfo] | None = None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tokens = self._tokens if tokens is None else tokens
-        content = json.dumps([asdict(t) for t in tokens.values()],
+        content = json.dumps([_dump(t) for t in tokens.values()],
                              ensure_ascii=False, indent=2).encode('utf-8')
         fd, tmp_name = tempfile.mkstemp(prefix=self.path.name + '.', suffix='.tmp',
                                         dir=self.path.parent)
@@ -432,13 +491,15 @@ class TokenStore:
         self._last_persist = {token_id: ts for token_id, ts in self._last_persist.items()
                               if token_id in tokens}
 
-    def create(self, name: str, role: str = 'user') -> tuple[TokenInfo, str]:
+    def create(self, name: str, role: str = 'user',
+               projects: list[str] | None = None) -> tuple[TokenInfo, str]:
         """Новый токен: (запись, сам токен — показать один раз)."""
         name = (name or '').strip()
         if not name:
             raise ValueError('Укажите имя владельца токена')
         if role not in ROLES:
             raise ValueError(f'Роль — одна из: {", ".join(ROLES)}')
+        projects = normalize_projects(projects)
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
         with _token_file_lock(self.path) as file_lock:
             with self._lock:
@@ -455,7 +516,8 @@ class TokenStore:
                         f'Лицензия «{state.info.owner}» — на {limit} токенов, все заняты: '
                         f'отзовите ненужный или расширьте лицензию.')
                 info = TokenInfo(id=secrets.token_hex(4), name=name, role=role, hash=_hash(token),
-                                 created_at=datetime.now().isoformat(timespec='seconds'))
+                                 created_at=datetime.now().isoformat(timespec='seconds'),
+                                 projects=projects)
                 candidate = {key: replace(value) for key, value in self._tokens.items()}
                 candidate[info.id] = info
                 self._save(candidate)
@@ -532,6 +594,8 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser('create', help='создать токен (показывается один раз)')
     c.add_argument('--name', required=True, help='владелец: имя человека или робота')
     c.add_argument('--role', default='user', choices=ROLES)
+    c.add_argument('--project', action='append', default=None, metavar='ID',
+                   help='привязать токен к проекту (можно повторять); без ключа — все проекты')
     sub.add_parser('list', help='список токенов')
     r = sub.add_parser('revoke', help='отозвать токен по id')
     r.add_argument('id')
@@ -539,17 +603,19 @@ def main(argv: list[str] | None = None) -> int:
     store = TokenStore(args.data_dir)
     if args.cmd == 'create':
         try:
-            info, token = store.create(args.name, args.role)
+            info, token = store.create(args.name, args.role, args.project)
         except ValueError as e:
             print(e, file=sys.stderr)
             return 1
-        print(f'Токен для «{info.name}» ({info.role}), id {info.id}:')
+        print(f'Токен для «{info.name}» ({info.role}), id {info.id}'
+              + (f', проекты: {", ".join(info.projects)}' if info.projects else '') + ':')
         print(token)
         print('Сохраните его сейчас — повторно он не показывается.')
     elif args.cmd == 'list':
         for t in store.list():
             print(f'{t.id}  {t.role:5}  {t.name}  создан {t.created_at}'
-                  + (f', последний вход {t.last_used}' if t.last_used else ''))
+                  + (f', последний вход {t.last_used}' if t.last_used else '')
+                  + (f', проекты: {", ".join(t.projects)}' if t.projects else ', все проекты'))
     else:
         info = store.revoke(args.id)
         print(f'Токен {info.id} («{info.name}») отозван.')
