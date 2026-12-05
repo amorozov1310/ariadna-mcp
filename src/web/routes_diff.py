@@ -8,7 +8,8 @@ from urllib.parse import quote
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from .app import get_pm, templates, project_read_lease, registry_writable
+from .app import (get_pm, templates, project_read_lease, registry_writable, project_visible,
+                  visible_projects)
 from ..core.project_manager import RegistryWriteBlocked, REGISTRY_WRITE_BLOCKED_TEXT
 
 router = APIRouter()
@@ -23,11 +24,25 @@ def _project(project_id: str):
         raise HTTPException(404, f"Проект «{project_id}» не найден")
 
 
-def _scheme(project, release_id: str = '') -> dict:
+def _check_other(request: Request, project, release_id: str = '') -> None:
+    """Сравнение читает ещё и другие проекты: базу из настроек, новый релиз
+    (параметр или из настроек). Токен с привязкой, который их не видит, получает
+    отказ без содержимого. Явно названный чужой релиз — 404, как несуществующий."""
+    if release_id and not project_visible(request, release_id):
+        raise HTTPException(404, f"Проект «{release_id}» не найден")
+    if project.base_project and not project_visible(request, project.base_project):
+        raise HTTPException(403, "Для сравнения нужен доступ к базовому проекту (типовой), "
+                                 "заданному в настройках проекта. Обратитесь к администратору.")
+    if not release_id and project.release_project and not project_visible(request, project.release_project):
+        raise HTTPException(403, "Для сравнения нужен доступ к проекту нового релиза, заданному "
+                                 "в настройках проекта. Обратитесь к администратору.")
+
+
+def _scheme(project, release_id: str = '', request: Request | None = None) -> dict:
     """Схема сравнения для шапки (_diff_header.html): база, этот проект, новый
     релиз — id и версия конфигурации из индекса; None — не задан или удалён."""
     pm = get_pm()
-    known = {p.id for p in pm.list_projects()}
+    known = {p.id for p in visible_projects(request, pm.list_projects())}
 
     def item(project_id: str):
         if not project_id or project_id not in known:
@@ -43,13 +58,14 @@ def _scheme(project, release_id: str = '') -> dict:
     }
 
 
-def _candidates(project_id: str) -> list:
-    return [p for p in get_pm().list_projects() if p.id != project_id]
+def _candidates(request: Request, project_id: str) -> list:
+    return [p for p in visible_projects(request, get_pm().list_projects()) if p.id != project_id]
 
 
 @router.get("/projects/{project_id}/diff", response_class=HTMLResponse)
 async def diff_page(request: Request, project_id: str, section: str = 'changed'):
     project = _project(project_id)
+    _check_other(request, project)
     pm = get_pm()
     section = section if section in _SECTIONS else 'changed'
     diff, error, pending = None, '', False
@@ -70,14 +86,15 @@ async def diff_page(request: Request, project_id: str, section: str = 'changed')
         "section": section,
         "sections": _SECTIONS,
         "error": error,
-        "scheme": _scheme(project),
-        "candidates": _candidates(project_id),
+        "scheme": _scheme(project, request=request),
+        "candidates": _candidates(request, project_id),
     })
 
 
 @router.get("/projects/{project_id}/diff/procedure", response_class=HTMLResponse)
 async def procedure_diff_page(request: Request, project_id: str, module: str, name: str):
     project = _project(project_id)
+    _check_other(request, project)
     try:
         result = await run_in_threadpool(get_pm().get_procedure_diff, project_id, module, name)
     except ValueError as e:
@@ -103,6 +120,7 @@ async def update_page(request: Request, project_id: str, release: str = ''):
     """Подготовка к обновлению: пересечение доработок с изменениями релиза."""
     from ..core.base_diff import CONFLICT_KINDS
     project = _project(project_id)
+    _check_other(request, project, release)
     pm = get_pm()
     result, error, hint, pending = None, '', '', False
     release = release or project.release_project
@@ -131,8 +149,8 @@ async def update_page(request: Request, project_id: str, release: str = ''):
         "kinds": CONFLICT_KINDS,
         "error": error,
         "hint": hint,
-        "scheme": _scheme(project, release),
-        "candidates": _candidates(project_id),
+        "scheme": _scheme(project, release, request),
+        "candidates": _candidates(request, project_id),
     })
 
 
@@ -151,12 +169,12 @@ def _format(fmt: str) -> str:
 
 
 @router.get("/projects/{project_id}/diff/export")
-async def diff_export(project_id: str, format: str = 'md'):
+async def diff_export(request: Request, project_id: str, format: str = 'md'):
     """«Что доработано» файлом. Если сравнение ещё не посчитано — считает
     (до полуминуты на больших конфигурациях), страница при этом не ждёт."""
     from ..core import diff_report
     fmt = _format(format)
-    _project(project_id)
+    _check_other(request, _project(project_id))
     try:
         diff = await run_in_threadpool(get_pm().get_base_diff, project_id)
     except ValueError as e:
@@ -166,12 +184,13 @@ async def diff_export(project_id: str, format: str = 'md'):
 
 
 @router.get("/projects/{project_id}/diff/update/export")
-async def update_export(project_id: str, release: str = '', format: str = 'md'):
+async def update_export(request: Request, project_id: str, release: str = '', format: str = 'md'):
     """«Обновление на новый релиз» файлом: Markdown — чек-лист пересечений,
     CSV — таблица для Excel с пустыми колонками «Решение» и «Ответственный»."""
     from ..core import diff_report
     fmt = _format(format)
     project = _project(project_id)
+    _check_other(request, project, release)
     release = release or project.release_project
     try:
         result = await run_in_threadpool(get_pm().get_update_conflicts, project_id, release)
@@ -186,6 +205,7 @@ async def update_export(project_id: str, release: str = '', format: str = 'md'):
 async def conflict_page(request: Request, project_id: str, release: str, module: str, name: str):
     """Обе правки процедуры — проекта и релиза, каждая от общей базы."""
     project = _project(project_id)
+    _check_other(request, project, release)
     pm = get_pm()
 
     def both():
@@ -230,9 +250,13 @@ def diff_warming(project_id: str):
 
 
 @router.post("/api/projects/{project_id}/comparison", dependencies=[Depends(registry_writable)])
-async def set_comparison(project_id: str, base_project: str = Form(''), release_project: str = Form(''),
-                         next: str = Form('')):
+async def set_comparison(request: Request, project_id: str, base_project: str = Form(''),
+                         release_project: str = Form(''), next: str = Form('')):
     _project(project_id)
+    for other in (base_project.strip(), release_project.strip()):
+        if other and not project_visible(request, other):
+            # Чужой проект неотличим от несуществующего (тот же текст, что у реестра).
+            raise HTTPException(400, f"Project '{other}' not found")
     try:
         get_pm().set_comparison(project_id, base_project, release_project)
     except RegistryWriteBlocked as e:
@@ -245,8 +269,10 @@ async def set_comparison(project_id: str, base_project: str = Form(''), release_
 
 
 @router.post("/api/projects/{project_id}/base", dependencies=[Depends(registry_writable)])
-async def set_base(project_id: str, base_project: str = Form('')):
+async def set_base(request: Request, project_id: str, base_project: str = Form('')):
     _project(project_id)
+    if base_project.strip() and not project_visible(request, base_project.strip()):
+        raise HTTPException(400, f"Project '{base_project.strip()}' not found")
     try:
         get_pm().set_base_project(project_id, base_project)
     except RegistryWriteBlocked as e:

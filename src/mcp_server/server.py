@@ -147,14 +147,21 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         if user is None or user.role != 'admin':
             raise ToolError(f'{action} — только для администратора (роль admin)')
 
-    def run(name: str, **kwargs) -> str:
+    def _scope(ctx) -> frozenset[str] | None:
+        """Проекты, доступные токену этого запроса (None — все). Пользователя
+        кладёт в scope MCPAuthMiddleware; без авторизации — без ограничений."""
+        request = getattr(ctx.request_context, 'request', None)
+        user = (getattr(request, 'scope', None) or {}).get('ariadna_user')
+        return user.allowed_projects() if user is not None else None
+
+    def run(ctx, name: str, **kwargs) -> str:
         # Ошибка инструмента уходит клиенту с isError=true — как и ошибки
         # валидации аргументов из SDK, а не обычным текстом. execute_tool
         # по-прежнему возвращает строку «Error: …» (её так и проверяют тесты);
         # превращение в ToolError — только здесь. SDK сам начинает текст с
         # «Error executing tool <имя>: », поэтому наш префикс «Error:» снимается.
         try:
-            text = execute_tool(pm, name, kwargs)
+            text = execute_tool(pm, name, kwargs, allowed_projects=_scope(ctx))
         except PROJECT_GONE:
             # Проект удалили, пока шёл запрос (delete_project под нагрузкой) —
             # штатно: одна строка в лог без трассировки и без пути индекса.
@@ -172,6 +179,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
                           "1С и языка запросов. Приоритет версии: version, настройка проекта, "
                           "новейшая загруженная справка.", annotations=_READ_ONLY)
     def platform_help(
+        ctx: Context,
         query: Annotated[str, Field(description="Имя, Тип.Метод, Новый Тип или слова для поиска")],
         kind: Annotated[str | None, Field(description="type, method, property, event, ctor, function, "
                                                       "global_property или query")] = None,
@@ -180,7 +188,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         limit: Annotated[int, Field(description=_LIMIT)] = 10,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('platform_help', query=query, kind=kind, version=version, project_id=project_id,
+        return run(ctx, 'platform_help', query=query, kind=kind, version=version, project_id=project_id,
                    limit=limit, offset=offset)
 
     # ── Project / index ──
@@ -190,8 +198,8 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
                      "Не требует project_id — вызывай первым, если id проекта неизвестен.",
         annotations=_READ_ONLY,
     )
-    def list_projects() -> str:
-        return run('list_projects')
+    def list_projects(ctx: Context) -> str:
+        return run(ctx, 'list_projects')
 
     @mcp.tool(
         description="Список источников данных проекта (основная конфигурация + расширения) "
@@ -199,9 +207,10 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def list_sources(
+        ctx: Context,
         project_id: Annotated[str | None, Field(description=_PID)] = None,
     ) -> str:
-        return run('list_sources', project_id=project_id)
+        return run(ctx, 'list_sources', project_id=project_id)
 
     @mcp.tool(
         description="Статистика индекса проекта: количество объектов, реквизитов, модулей, "
@@ -209,9 +218,10 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def get_index_status(
+        ctx: Context,
         project_id: Annotated[str | None, Field(description=_PID)] = None,
     ) -> str:
-        return run('get_index_status', project_id=project_id)
+        return run(ctx, 'get_index_status', project_id=project_id)
 
     @mcp.tool(
         description="Запустить переиндексацию проекта (всех источников или одного). "
@@ -219,10 +229,11 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
                      "завершение отслеживай через get_index_status.",
     )
     def reindex(
+        ctx: Context,
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         source_id: Annotated[str | None, Field(description="ID источника (пусто = все)")] = None,
     ) -> str:
-        return run('reindex', project_id=project_id, source_id=source_id)
+        return run(ctx, 'reindex', project_id=project_id, source_id=source_id)
 
     @mcp.tool(
         description="Записать в словарь проекта, какими словами пользователи называют объект, "
@@ -236,12 +247,13 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     )
     def add_glossary_term(
+        ctx: Context,
         target: Annotated[str, Field(description="Полное имя: Справочник.X, РегистрНакопления.X.Сумма (реквизит), ОбщийМодуль.X.Модуль.Процедура")],
         terms: Annotated[str, Field(description="Слова пользователей через запятую: «пайщики, долги пайщикам»")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         note: Annotated[str, Field(description="Пояснение: что это и когда так говорят (необязательно)")] = '',
     ) -> str:
-        return run('add_glossary_term', project_id=project_id, target=target, terms=terms, note=note)
+        return run(ctx, 'add_glossary_term', project_id=project_id, target=target, terms=terms, note=note)
 
     @mcp.tool(
         description="Записи словаря проекта: слова пользователей → объекты, реквизиты, процедуры "
@@ -250,12 +262,13 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def list_glossary(
+        ctx: Context,
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         query: Annotated[str | None, Field(description="Слова для отбора записей (необязательно)")] = None,
         limit: Annotated[int, Field(description=_LIMIT)] = 50,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('list_glossary', project_id=project_id, query=query, limit=limit, offset=offset)
+        return run(ctx, 'list_glossary', project_id=project_id, query=query, limit=limit, offset=offset)
 
     @mcp.tool(
         description="Удалить запись из словаря проекта по id (id — в list_glossary). Для "
@@ -264,10 +277,11 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=ToolAnnotations(destructiveHint=True),
     )
     def remove_glossary_term(
+        ctx: Context,
         entry_id: Annotated[str, Field(description="id записи из list_glossary")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
     ) -> str:
-        return run('remove_glossary_term', project_id=project_id, entry_id=entry_id)
+        return run(ctx, 'remove_glossary_term', project_id=project_id, entry_id=entry_id)
 
     @mcp.tool(
         description="Удалить источник из проекта — файлы на диске И данные в индексе. "
@@ -284,7 +298,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
     ) -> str:
         if confirm:
             _require_admin(ctx, 'Удаление источника')
-        return run('remove_source', project_id=project_id, source_id=source_id, confirm=confirm)
+        return run(ctx, 'remove_source', project_id=project_id, source_id=source_id, confirm=confirm)
 
     # ── Metadata search ──
 
@@ -297,6 +311,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def search_metadata(
+        ctx: Context,
         query: Annotated[str, Field(description="Поисковый запрос")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         kind: Annotated[str | None, Field(description="Фильтр: Справочник, Документ, РегистрСведений... (RU или EN)")] = None,
@@ -304,7 +319,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         limit: Annotated[int, Field(description=_LIMIT)] = 20,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('search_metadata', project_id=project_id, query=query, kind=kind,
+        return run(ctx, 'search_metadata', project_id=project_id, query=query, kind=kind,
                     source_id=source_id, limit=limit, offset=offset)
 
     @mcp.tool(
@@ -319,12 +334,13 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def get_object_details(
+        ctx: Context,
         full_name: Annotated[str, Field(description="Полное имя: Справочник.Номенклатура")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         source_id: Annotated[str | None, Field(description="ID источника (опционально — если объект есть в нескольких источниках)")] = None,
         detail: Annotated[str, Field(description='"brief" (по умолчанию) или "full"')] = 'brief',
     ) -> str:
-        return run('get_object_details', project_id=project_id, full_name=full_name,
+        return run(ctx, 'get_object_details', project_id=project_id, full_name=full_name,
                     source_id=source_id, detail=detail)
 
     @mcp.tool(
@@ -336,6 +352,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def search_attributes(
+        ctx: Context,
         query: Annotated[str, Field(description="Имя реквизита, слова синонима (заголовка) или часть типа")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         type_filter: Annotated[str | None, Field(description="Фильтр по типу: СправочникСсылка.Контрагенты")] = None,
@@ -343,7 +360,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         limit: Annotated[int, Field(description=_LIMIT)] = 30,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('search_attributes', project_id=project_id, query=query,
+        return run(ctx, 'search_attributes', project_id=project_id, query=query,
                     type_filter=type_filter, source_id=source_id, limit=limit, offset=offset)
 
     @mcp.tool(
@@ -353,13 +370,14 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def find_references(
+        ctx: Context,
         object_name: Annotated[str, Field(description="Имя объекта без вида: Номенклатура, Контрагенты. Совпадение по подстроке типа — реквизиты ровно этого типа идут первыми")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         source_id: Annotated[str | None, Field(description=_SID)] = None,
         limit: Annotated[int, Field(description=_LIMIT)] = 50,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('find_references', project_id=project_id, object_name=object_name,
+        return run(ctx, 'find_references', project_id=project_id, object_name=object_name,
                     source_id=source_id, limit=limit, offset=offset)
 
     @mcp.tool(
@@ -373,6 +391,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def knowledge_sources(
+        ctx: Context,
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         kind: Annotated[str | None, Field(description="Отчет (по умолчанию) или вид регистра (RU или EN)")] = None,
         full_name: Annotated[str | None, Field(description="Один объект: Отчет.ВыручкаПоКлиентам")] = None,
@@ -381,7 +400,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         limit: Annotated[int, Field(description=_LIMIT)] = 50,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('knowledge_sources', project_id=project_id, kind=kind, full_name=full_name,
+        return run(ctx, 'knowledge_sources', project_id=project_id, kind=kind, full_name=full_name,
                     include_query=include_query and bool(full_name), source_id=source_id,
                     limit=limit, offset=offset)
 
@@ -391,13 +410,14 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def list_objects(
+        ctx: Context,
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         kind: Annotated[str | None, Field(description="Тип: Справочник, Документ, РегистрСведений... (RU или EN)")] = None,
         source_id: Annotated[str | None, Field(description=_SID)] = None,
         limit: Annotated[int, Field(description=_LIMIT)] = 100,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('list_objects', project_id=project_id, kind=kind,
+        return run(ctx, 'list_objects', project_id=project_id, kind=kind,
                     source_id=source_id, limit=limit, offset=offset)
 
     # ── BSL code analysis ──
@@ -410,6 +430,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def search_procedures(
+        ctx: Context,
         query: Annotated[str, Field(description="Имя или часть имени процедуры")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         module_filter: Annotated[str | None, Field(description="Часть имени модуля: ОбщегоНазначения, РеализацияТоваровУслуг")] = None,
@@ -418,7 +439,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         limit: Annotated[int, Field(description=_LIMIT)] = 30,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('search_procedures', project_id=project_id, query=query,
+        return run(ctx, 'search_procedures', project_id=project_id, query=query,
                     module_filter=module_filter, export_only=export_only,
                     source_id=source_id, limit=limit, offset=offset)
 
@@ -428,12 +449,13 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def get_procedure_code(
+        ctx: Context,
         module_name: Annotated[str, Field(description=_MODULE)],
         procedure_name: Annotated[str, Field(description="Имя процедуры или функции (регистр не важен)")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         source_id: Annotated[str | None, Field(description="ID источника — если модуль с таким именем есть и в конфигурации, и в расширении")] = None,
     ) -> str:
-        return run('get_procedure_code', project_id=project_id,
+        return run(ctx, 'get_procedure_code', project_id=project_id,
                     module_name=module_name, procedure_name=procedure_name, source_id=source_id)
 
     @mcp.tool(
@@ -445,12 +467,13 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def get_procedure_context(
+        ctx: Context,
         module_name: Annotated[str, Field(description=_MODULE)],
         procedure_name: Annotated[str, Field(description="Имя процедуры или функции (регистр не важен)")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         source_id: Annotated[str | None, Field(description="ID источника — если модуль с таким именем есть и в конфигурации, и в расширении")] = None,
     ) -> str:
-        return run('get_procedure_context', project_id=project_id,
+        return run(ctx, 'get_procedure_context', project_id=project_id,
                     module_name=module_name, procedure_name=procedure_name, source_id=source_id)
 
     @mcp.tool(
@@ -466,6 +489,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def diff_from_base(
+        ctx: Context,
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         object_name: Annotated[str | None, Field(description="Полное имя объекта (Документ.ЗаказКлиента) или модуля — изменения только по нему")] = None,
         module_name: Annotated[str | None, Field(description="Модуль процедуры (вместе с procedure_name — diff её текста)")] = None,
@@ -475,7 +499,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         limit: Annotated[int, Field(description=_LIMIT)] = 30,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('diff_from_base', project_id=project_id, object_name=object_name,
+        return run(ctx, 'diff_from_base', project_id=project_id, object_name=object_name,
                    module_name=module_name, procedure_name=procedure_name, section=section,
                    source_id=source_id, limit=limit, offset=offset)
 
@@ -492,6 +516,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def update_conflicts(
+        ctx: Context,
         release_project: Annotated[str, Field(description="ID проекта с новым релизом типовой (list_projects); пустая строка — новый релиз из настроек проекта")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         object_name: Annotated[str | None, Field(description="Полное имя объекта — пересечения только по нему")] = None,
@@ -501,7 +526,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         limit: Annotated[int, Field(description=_LIMIT)] = 50,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('update_conflicts', project_id=project_id, release_project=release_project,
+        return run(ctx, 'update_conflicts', project_id=project_id, release_project=release_project,
                    object_name=object_name, module_name=module_name, procedure_name=procedure_name,
                    source_id=source_id, limit=limit, offset=offset)
 
@@ -512,6 +537,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def get_call_tree(
+        ctx: Context,
         procedure_name: Annotated[str, Field(description="Имя процедуры (регистр не важен)")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         module_name: Annotated[str | None, Field(description=_MODULE + ". Без него строятся деревья для всех одноимённых процедур")] = None,
@@ -520,7 +546,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         source_id: Annotated[str | None, Field(description="ID источника (для фильтрации корня дерева)")] = None,
         max_nodes: Annotated[int, Field(description="Жёсткий лимит узлов на всё дерево — при превышении вывод помечается как усечённый")] = 200,
     ) -> str:
-        return run('get_call_tree', project_id=project_id, procedure_name=procedure_name,
+        return run(ctx, 'get_call_tree', project_id=project_id, procedure_name=procedure_name,
                     module_name=module_name, direction=direction, depth=depth,
                     source_id=source_id, max_nodes=max_nodes)
 
@@ -535,6 +561,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def search_code(
+        ctx: Context,
         query: Annotated[str, Field(description="Текст для поиска")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         file_pattern: Annotated[str | None, Field(description="Часть пути к файлу в выгрузке: CommonModules/, Documents/РеализацияТоваровУслуг")] = None,
@@ -542,7 +569,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         limit: Annotated[int, Field(description=_LIMIT)] = 30,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('search_code', project_id=project_id, query=query,
+        return run(ctx, 'search_code', project_id=project_id, query=query,
                     file_pattern=file_pattern, source_id=source_id, limit=limit, offset=offset)
 
     @mcp.tool(
@@ -556,6 +583,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def semantic_search_code(
+        ctx: Context,
         query: Annotated[str, Field(description="Что ищем, своими словами или именем процедуры")],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         source_id: Annotated[str | None, Field(description=_SID)] = None,
@@ -564,7 +592,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
     ) -> Annotated[CallToolResult, SemanticSearchResult]:
         args = dict(project_id=project_id, query=query, source_id=source_id, limit=limit, offset=offset)
         try:
-            data = semantic_search_payload(pm, args)
+            data = semantic_search_payload(pm, args, allowed_projects=_scope(ctx))
         except PROJECT_GONE:
             logger.info("Инструмент semantic_search_code: проект удалён во время запроса")
             raise ToolError(PROJECT_GONE_MESSAGE) from None
@@ -584,11 +612,12 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def get_module_outline(
+        ctx: Context,
         module_name: Annotated[str, Field(description=_MODULE)],
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         source_id: Annotated[str | None, Field(description="ID источника (если одинаковое имя модуля в разных источниках)")] = None,
     ) -> str:
-        return run('get_module_outline', project_id=project_id,
+        return run(ctx, 'get_module_outline', project_id=project_id,
                     module_name=module_name, source_id=source_id)
 
     @mcp.tool(
@@ -601,13 +630,14 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def find_broken_calls(
+        ctx: Context,
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         source_id: Annotated[str | None, Field(description="Только вызовы из этого источника (пусто — все)")] = None,
         module_name: Annotated[str | None, Field(description="Только вызовы из модуля или в модуль, чьё имя содержит эту строку")] = None,
         limit: Annotated[int, Field(description="Макс. результатов на страницу (не больше 500; дальше — через offset)")] = 50,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
     ) -> str:
-        return run('find_broken_calls', project_id=project_id, source_id=source_id,
+        return run(ctx, 'find_broken_calls', project_id=project_id, source_id=source_id,
                    module_name=module_name, limit=limit, offset=offset)
 
     @mcp.tool(description="Сверить вызовы в модулях BSL со справкой платформы проекта. Показывает "
@@ -615,6 +645,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
                           "Неизвестный тип помечается «Не проверено». Для поиска ошибок передайте level=error.",
               annotations=_READ_ONLY)
     def check_platform_calls(
+        ctx: Context,
         project_id: Annotated[str | None, Field(description=_PID)] = None,
         source_id: Annotated[str | None, Field(description="Проверить только модули этого источника")] = None,
         limit: Annotated[int, Field(description=_LIMIT)] = 50,
@@ -624,7 +655,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
             Field(description="Уровень или список уровней. Фильтр применяется до offset и limit."),
         ] = None,
     ) -> str:
-        return run('check_platform_calls', project_id=project_id, source_id=source_id,
+        return run(ctx, 'check_platform_calls', project_id=project_id, source_id=source_id,
                    limit=limit, offset=offset, level=level)
 
     @mcp.tool(
@@ -635,8 +666,9 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         annotations=_READ_ONLY,
     )
     def diagnose_index(
+        ctx: Context,
         project_id: Annotated[str | None, Field(description=_PID)] = None,
     ) -> str:
-        return run('diagnose_index', project_id=project_id)
+        return run(ctx, 'diagnose_index', project_id=project_id)
 
     return mcp

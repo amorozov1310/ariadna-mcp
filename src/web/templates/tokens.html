@@ -118,6 +118,14 @@
             <input type="text" name="name" placeholder="Иван Петров / робот выгрузки" required>
         </label>
         {{ role_select() }}
+        <label>Проекты
+            <select name="projects" multiple size="{{ [project_options|length, 4]|min if project_options else 1 }}"
+                    aria-describedby="projects-hint">
+                {% for p in project_options %}<option value="{{ p.id }}">{{ p.name }} ({{ p.id }})</option>{% endfor %}
+            </select>
+            <span class="text-muted form-hint" id="projects-hint">Ничего не выбрано — токен видит все проекты.
+                Выбранные — только их (Ctrl или Shift для нескольких).</span>
+        </label>
         <button type="submit" class="btn btn-primary">Создать токен</button>
         <button type="button" class="btn btn-ghost" id="token-cancel">Отмена</button>
     </form>
@@ -131,7 +139,7 @@
     <div class="table-scroll">
     <table class="detail-table">
         <thead><tr>
-            <th scope="col">Владелец</th><th scope="col">Роль</th><th scope="col">Создан</th>
+            <th scope="col">Владелец</th><th scope="col">Роль</th><th scope="col">Проекты</th><th scope="col">Создан</th>
             <th scope="col">Последний вход</th><th scope="col"><span class="visually-hidden">Действия</span></th>
         </tr></thead>
         <tbody>
@@ -140,6 +148,7 @@
         <tr>
             <td>{{ t.name }}{% if mine %} <span class="badge">вы</span>{% endif %}</td>
             <td>{{ t.role|role }}</td>
+            <td>{% if t.projects %}<span class="mono">{{ t.projects|join(', ') }}</span>{% else %}<span class="text-muted">все</span>{% endif %}</td>
             <td class="text-muted">{{ t.created_at|dt }}</td>
             <td class="text-muted">{{ t.last_used|dt if t.last_used else '—' }}</td>
             <td class="row-actions">
@@ -165,6 +174,9 @@
             (в настройке MCP-сервера — <span class="mono">"headers"</span>).</p>
         <p><b>Администратор</b> — проекты, их состав и удаление, токены, лицензия;
             <b>участник</b> — поиск, все инструменты чтения, обновление индекса, словарь.</p>
+        <p>Токен можно привязать к проектам: он видит только их, остальные для него не существуют.
+            Администратор с привязкой управляет только своими проектами — без создания проектов,
+            токенов и лицензии.</p>
         <p>Без лицензии — один токен (закрыть свой сервер бесплатно); токены для команды — по ключу.
             Подробно — docs/team.md.</p>
     </div>

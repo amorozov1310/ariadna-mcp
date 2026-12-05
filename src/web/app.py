@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from jinja2 import pass_context
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -91,13 +92,32 @@ def registry_writable() -> None:
 # Template globals (Этап U0)
 # ============================================
 
-def _all_projects() -> list[dict]:
+def request_user(request: Request):
+    """Пользователь запроса (кладёт auth_middleware) или None — авторизация
+    выключена."""
+    return getattr(request.state, 'user', None) if request is not None else None
+
+
+def visible_projects(request: Request, projects) -> list:
+    """Проекты (объекты с `.id`), которые видит токен запроса: токен без
+    привязки к проектам и выключенная авторизация видят все."""
+    user = request_user(request)
+    return list(projects) if user is None else user.visible_projects(projects)
+
+
+def project_visible(request: Request, project_id: str) -> bool:
+    user = request_user(request)
+    return user is None or user.can_see(project_id)
+
+
+def _all_projects(context=None) -> list[dict]:
     """Backs the project switcher in the shared shell (U8) — every page has
     it, so it's a template global rather than something each route has to
-    remember to put in its context."""
+    remember to put in its context. Только проекты, видимые токену запроса."""
     try:
+        request = context.get('request') if context is not None else None
         return [{'id': p.id, 'name': p.name, 'status': p.status}
-                for p in get_pm().list_projects()]
+                for p in visible_projects(request, get_pm().list_projects())]
     except Exception:
         logger.exception("Could not list projects for the header switcher")
         return []
@@ -149,7 +169,7 @@ def _asset_version() -> str:
     return str(int(stamp))
 
 
-templates.env.globals['all_projects'] = _all_projects
+templates.env.globals['all_projects'] = pass_context(_all_projects)
 templates.env.globals['asset_v'] = _asset_version()
 templates.env.globals['registry_readonly_reason'] = _registry_readonly_reason
 templates.env.globals['registry_quarantine'] = _registry_quarantine
@@ -277,7 +297,9 @@ def _error_context(request: Request, status: int, title: str, message: str,
     parts = [p for p in request.url.path.split('/') if p]
     if len(parts) >= 2 and parts[0] == 'projects':
         try:
-            project = get_pm().get_project(parts[1])
+            # Чужой для токена проект в оболочке не показываем: неотличим от несуществующего.
+            if project_visible(request, parts[1]):
+                project = get_pm().get_project(parts[1])
         except Exception:
             project = None
     return {'status': status, 'title': title, 'message': message,
@@ -348,7 +370,7 @@ def health():
 
 
 @app.get("/ready")
-def ready(project: str | None = None):
+def ready(request: Request, project: str | None = None):
     """Готовность проектов отвечать на запросы (docs/operations.md): 200 —
     готовы, 503 — нет (идёт переиндексация, ошибка, не проиндексирован).
     ?project=ID — один проект, 404 — его нет. Только реестр и строка
@@ -364,8 +386,13 @@ def ready(project: str | None = None):
         return JSONResponse({'ready': False, **state}, status_code=503)
     if project is None:
         body = readiness(pm)
+        # Токен с привязкой видит готовность только своих проектов.
+        body['projects'] = [p for p in body['projects'] if project_visible(request, p['id'])]
+        body['ready'] = all(p['ready'] for p in body['projects'])
     else:
         try:
+            if not project_visible(request, project):
+                raise KeyError(project)
             body = project_readiness(pm, project)
         except (KeyError, ProjectNotFoundError, IndexRemovedError):
             # JSON и без Accept: /ready опрашивают curl и оркестраторы.

@@ -52,7 +52,8 @@ AI-агенты (Claude Code, Cursor, Codex) находят нужный объ�
   работает без интернета
 - **MCP Server** — streamable HTTP, project-scoped tools
 - **Общий сервер для команды** — личные токены и роли `admin`/`user` для
-  людей и роботов ([docs/team.md](docs/team.md)); регулярное обновление
+  людей и роботов, токены можно привязать к проектам
+  ([docs/team.md](docs/team.md)); регулярное обновление
   индекса из информационной базы скриптами для Windows и Linux
   ([docs/update.md](docs/update.md))
 - **Эксплуатация** — `/ready` (готовность проектов), манифест индекса,
