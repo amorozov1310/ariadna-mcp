@@ -297,7 +297,9 @@ def _error_context(request: Request, status: int, title: str, message: str,
     parts = [p for p in request.url.path.split('/') if p]
     if len(parts) >= 2 and parts[0] == 'projects':
         try:
-            project = get_pm().get_project(parts[1])
+            # Чужой для токена проект в оболочке не показываем: неотличим от несуществующего.
+            if project_visible(request, parts[1]):
+                project = get_pm().get_project(parts[1])
         except Exception:
             project = None
     return {'status': status, 'title': title, 'message': message,

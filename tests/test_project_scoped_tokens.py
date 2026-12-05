@@ -336,3 +336,16 @@ def test_web_unscoped_user_unchanged(web):
     headers = {'Authorization': f'Bearer {token}'}
     assert client.get('/projects/beta', headers=headers).status_code == 200
     assert client.get('/', headers=headers).text.count('/projects/') >= 3
+
+
+def test_web_foreign_404_page_does_not_leak_project(web):
+    manager, client, h = web
+    manager.update_project('beta', name='Секретный клиент Омега')
+    headers = h['scoped_user']
+    foreign = client.get('/projects/beta/search', headers=headers)
+    missing = client.get('/projects/zzzz/search', headers=headers)
+    assert foreign.status_code == missing.status_code == 404
+    assert 'Омега' not in foreign.text and 'Омега' not in client.get('/projects/beta', headers=headers).text
+    assert foreign.text.replace('beta', 'zzzz') == missing.text
+    # Администратор без привязки видит имя в оболочке как раньше.
+    assert 'Омега' in client.get('/projects/beta', headers=h['admin']).text
