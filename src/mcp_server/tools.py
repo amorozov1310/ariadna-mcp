@@ -45,7 +45,18 @@ _MCP_WRITE_TOOLS = frozenset({'reindex', 'remove_source', 'add_glossary_term',
 # PROJECT RESOLUTION
 # ============================================
 
-def _resolve_project_id(pm: ProjectManager, args: dict) -> tuple[str | None, str | None]:
+def _visible(allowed: frozenset[str] | None, project_id: str) -> bool:
+    """Проект доступен токену: allowed — id в casefold или None (все проекты)."""
+    return allowed is None or (project_id or '').casefold() in allowed
+
+
+def _visible_projects(pm: ProjectManager, allowed: frozenset[str] | None) -> list:
+    projects = pm.list_projects()
+    return projects if allowed is None else [p for p in projects if _visible(allowed, p.id)]
+
+
+def _resolve_project_id(pm: ProjectManager, args: dict,
+                        allowed: frozenset[str] | None = None) -> tuple[str | None, str | None]:
     """
     Returns (project_id, error). If args has a project_id, validates it
     exists. If not, defaults to the registry's only project when there is
@@ -54,32 +65,56 @@ def _resolve_project_id(pm: ProjectManager, args: dict) -> tuple[str | None, str
 
     R9: возвращается каноническое написание ID из реестра (get_project) —
     в ответах и сообщениях проект называется так, как он записан.
+
+    allowed — привязка токена к проектам (id в casefold; None — без неё).
+    Проект вне привязки неотличим от несуществующего: тот же текст ошибки,
+    список «Available» — только из видимых проектов; единственный проект
+    по умолчанию выбирается среди видимых.
     """
     project_id = (args.get('project_id') or '').strip()
 
     if project_id:
         try:
             project = pm.get_project(project_id)
+            if not _visible(allowed, project.id):
+                raise KeyError(project_id)
         except KeyError:
             # R4: повреждённый реестр без валидного состояния — явное
             # сообщение о нечитаемом реестре, а не «project not found».
             blocked = pm.registry_read_blocked_reason()
             if blocked:
                 return None, f'Error: {blocked}'
-            available = ', '.join(p.id for p in pm.list_projects())
+            available = ', '.join(p.id for p in _visible_projects(pm, allowed))
             return None, f"Error: project '{project_id}' not found. Available: {available or 'none'}"
         return project.id, None
 
     blocked = pm.registry_read_blocked_reason()
     if blocked:
         return None, f'Error: {blocked}'
-    projects = pm.list_projects()
+    projects = _visible_projects(pm, allowed)
     if len(projects) == 1:
         return projects[0].id, None
     if not projects:
         return None, "Error: no projects found. Create one via Web UI at :19878"
     available = ', '.join(p.id for p in projects)
     return None, f"Error: project_id is required (multiple projects exist). Available: {available}"
+
+
+def _comparison_denied(pm: ProjectManager, project_id: str, allowed: frozenset[str] | None,
+                       *, base: bool = False, release: bool = False) -> str | None:
+    """Сравнение (diff_from_base, update_conflicts) читает ещё и базу проекта,
+    а update_conflicts — проект нового релиза из настроек. Если токен их не
+    видит — отказ без содержимого и без названия проекта."""
+    if allowed is None:
+        return None
+    project = pm.get_project(project_id)
+    if base and project.base_project and not _visible(allowed, project.base_project):
+        return ("Error: для сравнения нужен доступ к базовому проекту (типовой), заданному в "
+                "настройках проекта, а токен к нему не привязан — обратитесь к администратору")
+    if release and project.release_project and not _visible(allowed, project.release_project):
+        return ("Error: для сравнения нужен доступ к проекту нового релиза, заданному в "
+                "настройках проекта, а токен к нему не привязан — обратитесь к администратору")
+    return None
 
 
 def _unknown_source_error(pm: ProjectManager, project_id: str, source_id: str) -> str | None:
@@ -436,10 +471,11 @@ def is_error_text(text: str) -> bool:
     return text.startswith('Error')
 
 
-def semantic_search_payload(pm: ProjectManager, args: dict) -> dict | str:
+def semantic_search_payload(pm: ProjectManager, args: dict,
+                            allowed_projects: frozenset[str] | None = None) -> dict | str:
     """Результат semantic_search_code как данные (structuredContent в server.py)
     или текст ошибки «Error: …» — с той же проверкой проекта и источника."""
-    project_id, error = _resolve_project_id(pm, args)
+    project_id, error = _resolve_project_id(pm, args, allowed_projects)
     if error:
         return error
     source_id = (args.get('source_id') or '').strip() or None
@@ -452,8 +488,13 @@ def semantic_search_payload(pm: ProjectManager, args: dict) -> dict | str:
                                       source_id, args.get('limit'), args.get('offset', 0))
 
 
-def execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
-    """Execute a tool and return text result."""
+def execute_tool(pm: ProjectManager, tool: str, args: dict,
+                 allowed_projects: frozenset[str] | None = None) -> str:
+    """Execute a tool and return text result.
+
+    allowed_projects — привязка токена к проектам (id в casefold, None — все):
+    передаётся явно, глобального состояния нет. Проекты вне привязки для
+    инструмента не существуют."""
     requested = args.get('limit')
     try:
         capped = tool in _PAGED_TOOLS and requested is not None and int(requested) > MAX_LIMIT
@@ -463,7 +504,7 @@ def execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
     # SearchEngine. Держим Database в пуле до форматирования всего ответа,
     # иначе вытеснение между запросами закрывает читателя посреди операции.
     if tool in ('list_projects', 'platform_help'):
-        return _execute_tool_capped(pm, tool, args, capped, requested)
+        return _execute_tool_capped(pm, tool, args, capped, requested, allowed_projects)
     # R1/R3/R4/R6: операции записи отклоняются до проверки проекта и до
     # любого открытия БД — read_lease ниже открыл бы (и создал) index.db
     # ещё до проверки права записи, и отклонённый reindex оставлял бы на
@@ -474,18 +515,19 @@ def execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
         blocked = _write_blocked(pm)
         if blocked:
             return blocked
-    project_id, error = _resolve_project_id(pm, args)
+    project_id, error = _resolve_project_id(pm, args, allowed_projects)
     if error:
         return error
     with pm.read_lease(project_id):
-        return _execute_tool_capped(pm, tool, args, capped, requested)
+        return _execute_tool_capped(pm, tool, args, capped, requested, allowed_projects)
 
 
 def _execute_tool_capped(pm: ProjectManager, tool: str, args: dict,
-                         capped: bool, requested) -> str:
+                         capped: bool, requested,
+                         allowed: frozenset[str] | None = None) -> str:
     if not capped:
-        return _execute_tool(pm, tool, args)
-    text = _execute_tool(pm, tool, {**args, 'limit': MAX_LIMIT})
+        return _execute_tool(pm, tool, args, allowed)
+    text = _execute_tool(pm, tool, {**args, 'limit': MAX_LIMIT}, allowed)
     if is_error_text(text):
         return text
     return (f"{text}\n(limit={requested} урезан до {MAX_LIMIT} — больше за один вызов не "
@@ -532,18 +574,21 @@ def _help_miss_hint(pm: ProjectManager, project, query: str, version: str, kind:
     return ' Вероятно, это процедура конфигурации. Ищите через search_procedures или search_code.'
 
 
-def _platform_help(pm: ProjectManager, args: dict) -> str:
+def _platform_help(pm: ProjectManager, args: dict,
+                   allowed: frozenset[str] | None = None) -> str:
     project_id = (args.get('project_id') or '').strip()
     requested_version = (args.get('version') or '').strip()
     if project_id:
         try:
             project = pm.get_project(project_id)
+            if not _visible(allowed, project.id):
+                raise KeyError(project_id)       # чужой проект == несуществующий
         except KeyError:
             if not requested_version:
                 return f'Error: проект «{project_id}» не найден'
             project = None
     else:
-        projects = pm.list_projects()
+        projects = _visible_projects(pm, allowed)
         project = projects[0] if len(projects) == 1 else None
     help_index = _project_help(pm, project, requested_version)
     if isinstance(help_index, str):
@@ -579,16 +624,17 @@ def _platform_help(pm: ProjectManager, args: dict) -> str:
     return '\n\n'.join(parts)
 
 
-def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
+def _execute_tool(pm: ProjectManager, tool: str, args: dict,
+                  allowed: frozenset[str] | None = None) -> str:
     if tool == 'platform_help':
-        return _platform_help(pm, args)
+        return _platform_help(pm, args, allowed)
     if tool == 'list_projects':
         # R4: повреждённый реестр без валидного состояния — явная ошибка,
         # а не «нет проектов».
         blocked = pm.registry_read_blocked_reason()
         if blocked:
             return f'Error: {blocked}'
-        projects = pm.list_projects()
+        projects = _visible_projects(pm, allowed)
         if not projects:
             return "No projects found. Create one via Web UI at :19878"
         lines = [f"Projects ({len(projects)}):"]
@@ -596,7 +642,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
             lines.append(f"  {p.id} — {p.name} [{p.status}] {p.index_stats.total_objects} objects")
         return '\n'.join(lines)
 
-    project_id, error = _resolve_project_id(pm, args)
+    project_id, error = _resolve_project_id(pm, args, allowed)
     if error:
         return error
 
@@ -968,6 +1014,9 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
             module_name = (args.get('module_name') or '').strip()
             proc_name = (args.get('procedure_name') or '').strip()
             object_name = (args.get('object_name') or '').strip()
+            denied = _comparison_denied(pm, project_id, allowed, base=True)
+            if denied:
+                return denied
             try:
                 if proc_name:
                     if not module_name:
@@ -1006,6 +1055,20 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
             proc_name = (args.get('procedure_name') or '').strip()
             object_name = (args.get('object_name') or '').strip()
             src = source_id or None           # None — основная конфигурация проекта
+            denied = _comparison_denied(pm, project_id, allowed, base=True)
+            if denied:
+                return denied
+            if release_id:
+                # Явно названный чужой релиз неотличим от несуществующего.
+                try:
+                    if not _visible(allowed, pm.get_project(release_id).id):
+                        return f"Error: Проект «{release_id}» не найден"
+                except KeyError:
+                    pass
+            else:
+                denied = _comparison_denied(pm, project_id, allowed, release=True)
+                if denied:
+                    return denied
             try:
                 result = pm.get_update_conflicts(project_id, release_id, source_id=src)
                 if proc_name:
@@ -1047,7 +1110,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict) -> str:
             return '\n'.join(lines)
 
         case 'semantic_search_code':
-            data = semantic_search_payload(pm, args)
+            data = semantic_search_payload(pm, args, allowed)
             return data if isinstance(data, str) else semantic_search.format_text(data)
 
         case 'find_broken_calls':
