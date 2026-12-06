@@ -245,6 +245,73 @@ def create_token(request: Request, name: str = Form(''), role: str = Form('user'
     return resp
 
 
+# ------------------------------------------------ JSON-API токенов (для сервисов)
+# Тот же TokenStore, что у страницы «Доступ и токены», но без cookie и
+# перенаправлений: внешний сервис (кабинет клиента SaaS) выпускает и отзывает
+# токены программно. Доступ — как у /api/admin/*: администратор без привязки к
+# проектам (auth_middleware, _SERVER_ADMIN_*). Значение токена отдаётся один раз —
+# в ответе на создание, с Cache-Control: no-store.
+
+def _token_json(info) -> dict:
+    return {'id': info.id, 'name': info.name, 'role': info.role,
+            'projects': list(info.projects) if info.projects else None,
+            'created_at': info.created_at, 'last_used': info.last_used}
+
+
+@router.get('/api/admin/v1/tokens')
+def api_list_tokens(project: str = ''):
+    """Токены сервера; project — только привязанные к этому проекту."""
+    store = tokens()
+    items = store.list()
+    if project:
+        key = project.casefold()
+        items = [t for t in items if t.projects and key in {p.casefold() for p in t.projects}]
+    return {'enabled': store.enabled(), 'limit': store.limit(), 'used': len(store.list()),
+            'tokens': [_token_json(t) for t in items]}
+
+
+@router.post('/api/admin/v1/tokens')
+async def api_create_token(request: Request):
+    """{"name", "role": "user"|"admin", "projects": [...]} → 201 и значение токена."""
+    store = tokens()
+    if not store.enabled():
+        # Первый токен включает авторизацию для всех — только осознанно,
+        # через страницу «Доступ и токены» или python -m src.auth.
+        raise HTTPException(409, 'Вход по токенам не включён: первый токен создаётся на странице '
+                                 '«Доступ и токены» или командой python -m src.auth create')
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, 'Тело запроса — JSON: {"name", "role", "projects"}') from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, 'Тело запроса — JSON-объект')
+    try:
+        info, token = store.create(str(body.get('name') or ''), str(body.get('role') or 'user'),
+                                   body.get('projects'))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    return JSONResponse({**_token_json(info), 'token': token}, status_code=201,
+                        headers={'Cache-Control': 'no-store'})
+
+
+@router.post('/api/admin/v1/tokens/{token_id}/revoke')
+def api_revoke_token(token_id: str):
+    store = tokens()
+    target = next((t for t in store.list() if t.id == token_id), None)
+    if target is None:
+        raise HTTPException(404, 'Токен не найден')
+    if (target.role == 'admin' and len(store.list()) > 1
+            and not any(t.role == 'admin' and t.id != token_id for t in store.list())):
+        raise HTTPException(409, 'Нельзя отозвать последний токен администратора, пока есть другие токены')
+    try:
+        info = store.revoke(token_id)
+    except KeyError:
+        raise HTTPException(404, 'Токен не найден') from None
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from None
+    return _token_json(info)
+
+
 @router.post('/api/admin/tokens/{token_id}/revoke')
 def revoke_token(request: Request, token_id: str):
     store = tokens()

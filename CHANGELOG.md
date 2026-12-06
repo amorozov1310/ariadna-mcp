@@ -2,6 +2,15 @@
 
 ## Не выпущено
 
+### Новое
+
+- JSON-API токенов для своих сервисов (например, кабинета клиентов SaaS):
+  `GET /api/admin/v1/tokens?project=<id>`, `POST /api/admin/v1/tokens`
+  (`{"name", "role", "projects"}` → 201, значение один раз, `Cache-Control:
+  no-store`), `POST /api/admin/v1/tokens/<id>/revoke`. Только администратор
+  без привязки к проектам; первый токен через API не создаётся. Подробно —
+  [docs/team.md](docs/team.md#выпуск-токенов-из-своего-сервиса-json-api).
+
 ### Исправлено
 
 - Робот обновления (`scripts/update_from_infobase.ps1|.sh`, `build_delta.py`)
