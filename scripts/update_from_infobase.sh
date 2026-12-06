@@ -10,7 +10,8 @@
 #      через xvfb-run (пакет xvfb).
 #   2. Передача в Ариадну: архивом tar.gz по сети (по умолчанию) или
 #      rsync в папку источников проекта (--target-root). Макеты (Template.*)
-#      не передаются — Ариадне они не нужны.
+#      не передаются, кроме схем компоновки данных: из них Ариадна берёт
+#      запросы отчётов.
 #   3. POST /api/projects/<проект>/sources/<источник>/refresh — Ариадна
 #      переиндексирует источник, скрипт ждёт окончания.
 #
@@ -162,6 +163,44 @@ urlencode() {
     python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1" 2>/dev/null         || printf '%s' "$1"
 }
 
+dcs_templates() {
+    # Схемы компоновки в каталоге $1: ./<объект>/Templates/<Имя>/Ext/Template.xml,
+    # если в описании ./<объект>/Templates/<Имя>.xml вид DataCompositionSchema.
+    # Правило то же, что у сервера и build_delta.py.
+    (cd "$1" && find . -path '*/Templates/*/Ext/Template.xml' -type f | while IFS= read -r f; do
+        meta="${f%/Ext/Template.xml}.xml"
+        [ -f "$meta" ] && grep -qF '<TemplateType>DataCompositionSchema</TemplateType>' "$meta" \
+            && printf '%s\n' "$f"
+    done)
+}
+
+slim_tar() {
+    # tar.gz выгрузки $2 без макетов (кроме схем компоновки) и журналов.
+    local archive="$1" dir="$2" list="$LOG_DIR/tar_files.lst"
+    { (cd "$dir" && find . -type f ! -name 'Template.*' ! -path './logs/*'); dcs_templates "$dir"; } > "$list" \
+        || fail 2 'не удалось составить список файлов'
+    tar -czf "$archive" -C "$dir" --no-recursion -T "$list" || fail 2 'не удалось собрать архив'
+    rm -f "$list"
+}
+
+delta_applied() {
+    # Ответ на передачу потерян: ждём, пока сервер отдаст манифест (во время
+    # индексации — 409), и сверяем его версию с целевой; затем статус проекта.
+    local base="$1" target_version="$2" deadline="$3" check="$LOG_DIR/manifest_check.json" code
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        code="$(curl -sS --max-time 60 -o "$check" -w '%{http_code}' "${auth[@]}" "$base/manifest")" || code=000
+        if [ "$code" = 200 ]; then
+            [ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["version"])' "$check")" \
+                = "$target_version" ] || return 1
+            curl -sS --max-time 60 "${auth[@]}" "${base%/sources/*}/status" \
+                | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "ready" else 1)'
+            return $?
+        fi
+        sleep 15
+    done
+    return 1
+}
+
 refresh() {
     local sid="$1" archive="$2"
     local url="$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/sources/$(urlencode "$sid")/refresh"
@@ -209,11 +248,15 @@ delta_refresh() {
         return 1
     fi
     [ "$get_status" = 200 ] || fail 2 "Ошибка получения манифеста: HTTP $get_status: $(cat "$manifest")"
-    python3 "$(dirname "$0")/build_delta.py" "$dir" "$manifest" "$archive" "$target" >/dev/null \
+    local built
+    built="$(python3 "$(dirname "$0")/build_delta.py" "$dir" "$manifest" "$archive" "$target")" \
         || fail 2 'Не удалось собрать разницу'
-    local base_version
+    log "Источник $sid: передаётся разница — файлов $(printf '%s' "$built" | python3 -c 'import json,sys;print(json.loads(sys.stdin.read().splitlines()[-1])["changed"])' 2>/dev/null || echo '?'), $(( $(stat -c %s "$archive") / 1048576 )) МБ"
+    local base_version target_version
     base_version="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["version"])' "$manifest")" \
         || fail 2 'Не удалось прочитать версию манифеста'
+    target_version="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["version"])' "$target")" \
+        || fail 2 'Не удалось прочитать версию целевого манифеста'
     while [ "$SECONDS" -lt "$deadline" ]; do
         local remaining=$((deadline - SECONDS))
         local curl_args=(-sS -o "$resp" -w '%{http_code}' -X POST -F wait=1 -F "timeout=$remaining"
@@ -221,7 +264,8 @@ delta_refresh() {
                          -F "delta_archive=@$archive;type=application/zip"
                          --max-time $((remaining + 60)))
         [ -n "${ARIADNA_TOKEN:-}" ] && curl_args+=(-H "Authorization: Bearer $ARIADNA_TOKEN")
-        post_status="$(curl "${curl_args[@]}" "$base/delta")" || fail 2 "Не удалось связаться с Ариадной ($base/delta)"
+        # Обрыв соединения (curl ≠ 0) — не сразу ошибка: проверяется ниже по манифесту.
+        post_status="$(curl "${curl_args[@]}" "$base/delta")" || post_status=000
         if [ "$post_status" = 409 ] && grep -q 'изменил' "$resp" && [ "$attempt" -eq 1 ]; then
             log "Манифест изменился во время передачи; пересобираю разницу"
             delta_refresh "$sid" "$dir" "$n" 2 "$deadline"
@@ -231,6 +275,14 @@ delta_refresh() {
         log "Источник занят; повтор через 5 секунд"
         sleep 5
     done
+    if [ "$post_status" = 000 ] || [ "$post_status" = 502 ] || [ "$post_status" = 504 ]; then
+        log "Ответ на передачу не получен (HTTP $post_status); проверяю, применилась ли разница"
+        if delta_applied "$base" "$target_version" "$deadline"; then
+            log "Источник $sid: разница применена, индексация завершена (ответ на передачу был потерян)"
+            rm -f "$archive"
+            return 0
+        fi
+    fi
     # Успешен только ответ самого POST: если срок истёк после сборки разницы,
     # POST не выполнялся, и код 200 от GET манифеста обновлением не считается.
     [ "$post_status" = 200 ] || fail 2 "Ошибка обновления источника $sid: HTTP ${post_status:-нет ответа}: $(cat "$resp" 2>/dev/null)"
@@ -249,20 +301,23 @@ for item in "${ITEMS[@]}"; do
         log "Копирование в $target"
         mkdir -p "$target" || fail 2 "не создать $target"
         # --delete — зеркало: удалённые в базе файлы удаляются и в Ариадне.
-        rsync -a --delete --exclude='Template.*' --exclude='logs/' "$dir/" "$target/" \
-            || fail 2 "rsync завершился с ошибкой"
+        # Схемы компоновки включаются до общего исключения макетов (порядок фильтров rsync).
+        dcs_templates "$dir" | sed 's|^\.||; s|^|+ |' > "$LOG_DIR/rsync_dcs.lst"
+        rsync -a --delete --filter="merge $LOG_DIR/rsync_dcs.lst" --exclude='Template.*' --exclude='logs/' \
+            "$dir/" "$target/" || fail 2 "rsync завершился с ошибкой"
+        rm -f "$LOG_DIR/rsync_dcs.lst"
         refresh "$sid" ''
     elif [ "$FULL_TRANSFER" = 0 ]; then
         if delta_refresh "$sid" "$dir" "$n"; then continue; fi
         archive="$DUMP_DIR/upload_$n.tar.gz"
         log "Полная передача: манифест недоступен или нет Python"
-        tar -czf "$archive" --exclude='Template.*' --exclude='logs' -C "$dir" . || fail 2 'не удалось собрать архив'
+        slim_tar "$archive" "$dir"
         refresh "$sid" "$archive"
         rm -f "$archive"
     else
         archive="$DUMP_DIR/upload_$n.tar.gz"
         log "Архив для передачи: $archive"
-        tar -czf "$archive" --exclude='Template.*' -C "$dir" . || fail 2 'не удалось собрать архив'
+        slim_tar "$archive" "$dir"
         log "Передача $(( $(stat -c %s "$archive") / 1048576 )) МБ в Ариадну"
         refresh "$sid" "$archive"
         rm -f "$archive"

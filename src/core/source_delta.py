@@ -130,9 +130,42 @@ def _path(value: str) -> str:
         if (any(c in _WINDOWS_RESERVED_CHARS for c in part)
                 or part.rstrip(" .") != part):
             raise DeltaError(f"Недопустимый путь файла: {value!r}")
-    if any(part.casefold().startswith("template.") for part in parts):
+    if any(part.casefold().startswith("template.") for part in parts) and not is_dcs_template_path(value):
         raise DeltaError(f"Макеты нельзя передавать: {value!r}")
     return value
+
+
+# Схемы компоновки данных — единственные макеты, которые читает индекс
+# (xml_metadata.read_dcs_queries: запросы отчётов). Остальные макеты (табличные,
+# двоичные, текстовые) в разницу не входят: это больше половины объёма выгрузки.
+DCS_TEMPLATE_MARKER = b"<TemplateType>DataCompositionSchema</TemplateType>"
+# Признак целевого манифеста клиента, который передаёт схемы компоновки. Без него
+# (робот до 1.13) схемы на сервере в сравнение не входят и не удаляются.
+TEMPLATES_SCOPE_KEY = "templates"
+TEMPLATES_SCOPE_DCS = "dcs"
+
+
+def is_dcs_template_path(rel: str) -> bool:
+    """Путь вида <объект>/Templates/<Имя>/Ext/Template.xml — место схемы
+    компоновки объекта. Сам вид макета по пути не определить (см. is_dcs_template)."""
+    parts = PurePosixPath(rel).parts
+    return (len(parts) >= 5 and parts[-1].casefold() == "template.xml"
+            and parts[-2].casefold() == "ext" and parts[-4].casefold() == "templates"
+            and not any(p.casefold().startswith("template.") for p in parts[:-1]))
+
+
+def is_dcs_template(root: Path, rel: str) -> bool:
+    """Template.xml макета вида DataCompositionSchema: вид записан в описании
+    макета <объект>/Templates/<Имя>.xml рядом с каталогом макета."""
+    if not is_dcs_template_path(rel):
+        return False
+    parts = PurePosixPath(rel).parts
+    meta = Path(root).joinpath(*parts[:-3]) / f"{parts[-3]}.xml"
+    try:
+        with meta.open("rb") as f:
+            return DCS_TEMPLATE_MARKER in f.read(256 * 1024)
+    except OSError:
+        return False
 
 
 def _staging_target(staging: Path, rel: str) -> Path:
@@ -191,8 +224,12 @@ def _safe_tree(root: Path) -> None:
 
 
 def _managed(path: str) -> bool:
+    """Путь входит в область разницы: не журнал и не макет, кроме места схемы
+    компоновки. Вид макета проверяет manifest() по описанию макета."""
     parts = PurePosixPath(path).parts
-    return not any(part.casefold().startswith("template.") or part.casefold() == 'logs' for part in parts)
+    if any(part.casefold() == 'logs' for part in parts):
+        return False
+    return is_dcs_template_path(path) or not any(part.casefold().startswith("template.") for part in parts)
 
 
 def manifest(root: Path, cache_path: Path) -> dict:
@@ -219,7 +256,7 @@ def manifest(root: Path, cache_path: Path) -> dict:
             for name in sorted(names):
                 full = Path(base) / name
                 rel = full.relative_to(root).as_posix()
-                if not _managed(rel):
+                if not _managed(rel) or (is_dcs_template_path(rel) and not is_dcs_template(root, rel)):
                     continue
                 rel = _path(rel)
                 st = full.stat()
@@ -243,7 +280,8 @@ def manifest(root: Path, cache_path: Path) -> dict:
                                         separators=(",", ":")).encode("utf-8")).hexdigest()
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_json(cache_path, {"files": files, "version": version, "root_identity": root_identity})
-    return {"version": version, "files": public}
+    # TEMPLATES_SCOPE_KEY объявляет клиенту, что сервер принимает схемы компоновки.
+    return {"version": version, TEMPLATES_SCOPE_KEY: TEMPLATES_SCOPE_DCS, "files": public}
 
 
 def _atomic_json(path: Path, data: dict) -> None:
@@ -557,6 +595,10 @@ def _apply_locked(root: Path, archive: BinaryIO, target_manifest: dict, base_ver
                     raise DeltaError(f"Размер или SHA-256 не совпадает: {rel}")
                 supplied.add(rel)
         old_files = current["files"]
+        if target_manifest.get(TEMPLATES_SCOPE_KEY) != TEMPLATES_SCOPE_DCS:
+            # Робот до 1.13 схем компоновки не передаёт: те, что уже лежат на
+            # сервере (полная загрузка в Web UI), не считаются удалёнными.
+            old_files = {p: v for p, v in old_files.items() if not is_dcs_template_path(p)}
         changed = {p for p, spec in normalized.items() if old_files.get(p) != spec}
         if changed != supplied:
             raise DeltaError("Архив должен содержать все изменённые и добавленные файлы")
