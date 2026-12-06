@@ -93,7 +93,8 @@ def test_refresh_with_archive_replaces_dump(web):
 def test_delta_refresh_updates_one_file_and_indexes(web):
     pm, client, _ = web
     manifest = client.get('/api/projects/p1/sources/main/manifest').json()
-    assert set(manifest) == {'version', 'files'}
+    assert set(manifest) == {'version', 'templates', 'files'}
+    assert manifest['templates'] == 'dcs'
     changed = MODULE
     path = pm.get_source_xml_path('p1', 'main') / Path(*changed.split('/'))
     payload = path.read_bytes() + '\nПроцедура НоваяРазница() Экспорт\nКонецПроцедуры\n'.encode()
@@ -616,3 +617,19 @@ def test_refresh_is_allowed_for_user_role(web, monkeypatch):
     # Замена источника через Web UI и его удаление — по-прежнему только admin.
     assert client.post('/api/projects/p1/sources/main/update', headers=auth).status_code == 403
     assert client.post('/api/projects/p1/sources/main/delete', headers=auth).status_code == 403
+
+
+def test_robot_scripts_send_dcs_templates_and_survive_lost_response():
+    """Оба робота передают схемы компоновки (правило сервера) и после обрыва
+    ответа сверяют версию манифеста, а не сразу падают с кодом 2."""
+    root = Path(__file__).parent.parent / 'scripts'
+    bash = (root / 'update_from_infobase.sh').read_text(encoding='utf-8')
+    powershell = (root / 'update_from_infobase.ps1').read_text(encoding='utf-8-sig')
+    marker = '<TemplateType>DataCompositionSchema</TemplateType>'
+    assert marker in bash and marker in powershell
+    assert "tar -czf \"$archive\" --exclude='Template.*'" not in bash
+    assert 'slim_tar "$archive" "$dir"' in bash and '--filter="merge $LOG_DIR/rsync_dcs.lst"' in bash
+    assert '|| post_status=000' in bash and 'delta_applied "$base" "$target_version" "$deadline"' in bash
+    assert '$dcs.Contains($_.FullName)' in powershell and 'Get-DcsTemplates $item.Dir' in powershell
+    assert "if ($status -in @('000', '502', '504'))" in powershell
+    assert 'Test-DeltaApplied $base $targetVersion $Deadline' in powershell

@@ -826,3 +826,101 @@ def test_transaction_failure_recovers_to_complete_tree(tmp_path, monkeypatch, po
     expected_old = {"old.xml": b"old", "change.xml": b"before"}
     expected_new = {"change.xml": b"after", "added.xml": b"added"}
     assert observed in (expected_old, expected_new)
+
+
+# ------------------------------------------------- схемы компоновки в разнице
+
+DCS_META = b'<MetaDataObject><Template><Properties><TemplateType>DataCompositionSchema</TemplateType></Properties></Template></MetaDataObject>'
+MXL_META = b'<MetaDataObject><Template><Properties><TemplateType>SpreadsheetDocument</TemplateType></Properties></Template></MetaDataObject>'
+DCS_PATH = "Reports/Отчёт/Templates/Схема/Ext/Template.xml"
+MXL_PATH = "Reports/Отчёт/Templates/Печать/Ext/Template.xml"
+
+
+def _dump_with_templates(root: Path) -> None:
+    tpl = root / "Reports" / "Отчёт" / "Templates"
+    (tpl / "Схема" / "Ext").mkdir(parents=True)
+    (tpl / "Печать" / "Ext").mkdir(parents=True)
+    (tpl / "Двоичный" / "Ext").mkdir(parents=True)
+    (tpl / "Схема.xml").write_bytes(DCS_META)
+    (tpl / "Схема" / "Ext" / "Template.xml").write_bytes(b"<DataCompositionSchema/>")
+    (tpl / "Печать.xml").write_bytes(MXL_META)
+    (tpl / "Печать" / "Ext" / "Template.xml").write_bytes(b"<document/>")
+    (tpl / "Двоичный" / "Ext" / "Template.bin").write_bytes(b"\x00bin")
+    (root / "Reports" / "Отчёт.xml").write_bytes(b"<report/>")
+
+
+def test_manifest_includes_dcs_templates_only(tmp_path):
+    root = tmp_path / "xml"
+    _dump_with_templates(root)
+    current = source_delta.manifest(root, tmp_path / "cache.json")
+    assert current["templates"] == "dcs"
+    assert DCS_PATH in current["files"]
+    assert MXL_PATH not in current["files"]
+    assert not any(p.endswith("Template.bin") for p in current["files"])
+    assert source_delta._managed(DCS_PATH) and source_delta._path(DCS_PATH) == DCS_PATH
+    assert not source_delta._managed("Reports/Отчёт/Templates/Схема/Ext/Template.bin")
+    assert not source_delta.is_dcs_template_path("Templates/Схема/Ext/Template.xml/x")
+
+
+def _load_builder():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("build_delta", Path("scripts/build_delta.py"))
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    return builder
+
+
+def _build(tmp_path, root, baseline, monkeypatch):
+    builder = _load_builder()
+    base = tmp_path / "manifest.json"
+    base.write_text(json.dumps(baseline, ensure_ascii=False), encoding="utf-8")
+    archive, target = tmp_path / "delta.zip", tmp_path / "target.json"
+    monkeypatch.setattr("sys.argv", ["build_delta.py", str(root), str(base), str(archive), str(target)])
+    assert builder.main() == 0
+    with zipfile.ZipFile(archive) as zf:
+        names = set(zf.namelist())
+    return json.loads(target.read_text(encoding="utf-8")), names
+
+
+def test_build_delta_sends_dcs_only_to_server_that_accepts_it(tmp_path, monkeypatch):
+    dump = tmp_path / "dump"
+    _dump_with_templates(dump)
+    # Старый сервер (манифест без «templates»): схемы не передаются, иначе он отклонит разницу.
+    target, names = _build(tmp_path, dump, {"version": "v0", "files": {}}, monkeypatch)
+    assert "templates" not in target and DCS_PATH not in target["files"] and DCS_PATH not in names
+    # Сервер 1.13+: схема входит в целевой манифест и в архив, остальные макеты — нет.
+    target, names = _build(tmp_path, dump, {"version": "v0", "templates": "dcs", "files": {}}, monkeypatch)
+    assert target["templates"] == "dcs"
+    assert DCS_PATH in target["files"] and DCS_PATH in names
+    assert MXL_PATH not in names and not any(n.endswith("Template.bin") for n in names)
+
+
+def test_dcs_round_trip_and_old_robot_keeps_server_schemas(tmp_path, monkeypatch):
+    dump = tmp_path / "dump"
+    _dump_with_templates(dump)
+    server = tmp_path / "server"
+    server.mkdir()
+    cache = tmp_path / "cache.json"
+    # 1. Новый робот: схема доезжает до сервера.
+    current = source_delta.manifest(server, cache)
+    target, _ = _build(tmp_path, dump, current, monkeypatch)
+    source_delta.apply(server, (tmp_path / "delta.zip").open("rb"), target, current["version"], current)
+    assert (server / Path(*DCS_PATH.split("/"))).read_bytes() == b"<DataCompositionSchema/>"
+    assert not (server / Path(*MXL_PATH.split("/"))).exists()
+    after = source_delta.manifest(server, cache)
+    assert after["version"] == target["version"]
+
+    # 2. Старый робот (целевой манифест без схем и без признака): схема на сервере не удаляется.
+    files = {p: (server / Path(*p.split("/"))).read_bytes() for p in after["files"] if p != DCS_PATH}
+    files["Reports/Отчёт.xml"] = b"<report changed/>"
+    old_target = _target(files)
+    source_delta.apply(server, _archive({"Reports/Отчёт.xml": files["Reports/Отчёт.xml"]}), old_target,
+                       after["version"], after)
+    assert (server / Path(*DCS_PATH.split("/"))).exists()
+
+    # 3. Новый робот, схему удалили из конфигурации: удаляется и на сервере.
+    current = source_delta.manifest(server, cache)
+    files = {p: (server / Path(*p.split("/"))).read_bytes() for p in current["files"] if p != DCS_PATH}
+    new_target = {**_target(files), "templates": "dcs"}
+    source_delta.apply(server, _archive({}), new_target, current["version"], current)
+    assert not (server / Path(*DCS_PATH.split("/"))).exists()

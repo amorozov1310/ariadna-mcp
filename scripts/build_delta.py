@@ -14,9 +14,36 @@ def _raise_walk_error(error):
     raise error
 
 
+# То же правило, что у сервера (src/core/source_delta.py): макеты не передаются,
+# кроме схем компоновки данных — из них индекс берёт запросы отчётов.
+DCS_TEMPLATE_MARKER = b'<TemplateType>DataCompositionSchema</TemplateType>'
+
+
+def _is_dcs_template_path(path: str) -> bool:
+    parts = Path(path).parts
+    return (len(parts) >= 5 and parts[-1].casefold() == 'template.xml'
+            and parts[-2].casefold() == 'ext' and parts[-4].casefold() == 'templates'
+            and not any(p.casefold().startswith('template.') for p in parts[:-1]))
+
+
+def _is_dcs_template(root: Path, path: str) -> bool:
+    """Template.xml макета вида DataCompositionSchema (вид — в <объект>/Templates/<Имя>.xml)."""
+    if not _is_dcs_template_path(path):
+        return False
+    parts = Path(path).parts
+    meta = Path(root).joinpath(*parts[:-3]) / f'{parts[-3]}.xml'
+    try:
+        with meta.open('rb') as f:
+            return DCS_TEMPLATE_MARKER in f.read(256 * 1024)
+    except OSError:
+        return False
+
+
 def _managed(path: str) -> bool:
     parts = Path(path).parts
-    return not any(part.casefold().startswith('template.') or part.casefold() == 'logs' for part in parts)
+    if any(part.casefold() == 'logs' for part in parts):
+        return False
+    return _is_dcs_template_path(path) or not any(part.casefold().startswith('template.') for part in parts)
 
 
 def _is_reparse_point(path: Path) -> bool:
@@ -38,6 +65,9 @@ def main() -> int:
     baseline = json.loads(args.server_manifest.read_text(encoding='utf-8'))
     if _is_reparse_point(args.root):
         raise ValueError(f'Символическая ссылка в исходной выгрузке: {args.root}')
+    # Схемы компоновки передаются, только если сервер о них знает (манифест
+    # сервера 1.13+ содержит «templates: dcs»); старый сервер их отклонил бы.
+    with_dcs = baseline.get('templates') == 'dcs'
     files = {}
     changed = []
     for base, dirs, names in os.walk(args.root, followlinks=False, onerror=_raise_walk_error):
@@ -51,7 +81,8 @@ def main() -> int:
             if _is_reparse_point(path):
                 raise ValueError(f'Символическая ссылка в исходной выгрузке: {path}')
             rel = path.relative_to(args.root).as_posix()
-            if not _managed(rel):
+            if not _managed(rel) or (_is_dcs_template_path(rel)
+                                     and not (with_dcs and _is_dcs_template(args.root, rel))):
                 continue
             if len(rel) > 1024 or '\\' in rel or '..' in Path(rel).parts:
                 raise ValueError(f'Недопустимый путь: {rel}')
@@ -66,7 +97,12 @@ def main() -> int:
                 changed.append((rel, path))
     version = hashlib.sha256(json.dumps(files, ensure_ascii=False, sort_keys=True,
                                         separators=(',', ':')).encode('utf-8')).hexdigest()
+    # «templates: dcs» — схемы компоновки входят в манифест; без признака сервер
+    # считает клиента старым и свои схемы в сравнение не берёт.
     target = {'version': version, 'files': dict(sorted(files.items()))}
+    if with_dcs:
+        target['templates'] = 'dcs'
+
     args.target_manifest.write_text(json.dumps(target, ensure_ascii=False, separators=(',', ':')),
                                     encoding='utf-8')
     with zipfile.ZipFile(args.archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as zf:

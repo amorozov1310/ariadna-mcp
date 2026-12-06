@@ -13,8 +13,9 @@
        -FullTransfer принудительно включает полный ZIP. Если /manifest отвечает
        404 или Python не установлен, используется полный ZIP автоматически.
        -TargetRoot сохраняет режим общей папки с robocopy.
-       Макеты (Template.*) не передаются: Ариадне они не нужны, а это больше
-       половины объёма выгрузки типовой.
+       Макеты (Template.*) не передаются — это больше половины объёма
+       выгрузки типовой, — кроме схем компоновки данных: из них Ариадна
+       берёт запросы отчётов.
     3. Ариадна переиндексирует источник и ждёт окончания:
        POST /api/projects/<проект>/sources/<источник>/delta.
 
@@ -159,14 +160,34 @@ if (-not $SkipDump) {
 }
 
 # ---------------------------------------------------------------- передача и индексация
+function Get-DcsTemplates([string]$Dir) {
+    # Схемы компоновки: <объект>\Templates\<Имя>\Ext\Template.xml, если в описании
+    # макета <объект>\Templates\<Имя>.xml вид DataCompositionSchema. Правило то же,
+    # что у сервера и build_delta.py. Результат — полные пути (без учёта регистра).
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    Get-ChildItem -Path $Dir -Recurse -File -Filter 'Template.xml' | ForEach-Object {
+        $ext = $_.Directory
+        $tpl = $ext.Parent
+        if ($ext.Name -ne 'Ext' -or -not $tpl -or $tpl.Parent.Name -ne 'Templates') { return }
+        $meta = Join-Path $tpl.Parent.FullName ($tpl.Name + '.xml')
+        if ((Test-Path -LiteralPath $meta) -and
+            (Select-String -LiteralPath $meta -SimpleMatch -Quiet '<TemplateType>DataCompositionSchema</TemplateType>')) {
+            [void]$set.Add($_.FullName)
+        }
+    }
+    return ,$set
+}
+
 function New-SlimZip([string]$Dir, [string]$ZipPath) {
-    # ZIP без макетов (Template.*): .NET ZipArchive, архивы больше 2 ГБ тоже.
+    # ZIP без макетов (Template.*), кроме схем компоновки: .NET ZipArchive, архивы больше 2 ГБ тоже.
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     if (Test-Path $ZipPath) { Remove-Item $ZipPath }
     $root = (Resolve-Path $Dir).Path.TrimEnd('\') + '\'
+    $dcs = Get-DcsTemplates $Dir
     $zip = [System.IO.Compression.ZipFile]::Open($ZipPath, 'Create')
     try {
-        Get-ChildItem -Path $Dir -Recurse -File | Where-Object { $_.Name -notlike 'Template.*' } | ForEach-Object {
+        Get-ChildItem -Path $Dir -Recurse -File |
+            Where-Object { $_.Name -notlike 'Template.*' -or $dcs.Contains($_.FullName) } | ForEach-Object {
             $rel = $_.FullName.Substring($root.Length).Replace('\', '/')
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $zip, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Fastest) | Out-Null
@@ -188,6 +209,25 @@ function Invoke-Refresh($Item, [string]$ZipPath) {
     $json = $body | ConvertFrom-Json
     Write-Log ("Источник «{0}»: {1}, {2} с; модулей {3}, процедур {4}" -f $Item.Source, $json.status,
                $json.duration_sec, $json.index.total_modules, $json.index.total_procedures)
+}
+
+function Test-DeltaApplied([string]$Base, [string]$TargetVersion, [long]$Deadline) {
+    # Манифест отдаётся, когда проект не индексируется (иначе 409); версия совпала
+    # с целевой — разница применена. Затем статус проекта: ready — индекс готов.
+    $check = Join-Path $LogDir 'manifest_check.json'
+    $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
+    while ($script:DeltaStopwatch.ElapsedMilliseconds -lt $Deadline) {
+        $code = & curl.exe -sS -o $check -w '%{http_code}' --max-time 60 @auth "$Base/manifest"
+        if ($code -eq '200') {
+            $version = (Get-Content $check -Raw -Encoding UTF8 | ConvertFrom-Json).version
+            if ($version -ne $TargetVersion) { return $false }
+            $projectUrl = $Base -replace '/sources/[^/]+$', ''
+            $state = & curl.exe -sS --max-time 60 @auth "$projectUrl/status" | ConvertFrom-Json
+            return ($state.status -eq 'ready')
+        }
+        Start-Sleep -Seconds 15
+    }
+    return $false
 }
 
 function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Deadline = 0) {
@@ -215,9 +255,13 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
     if ($status -ne '200') { Fail 2 "Ошибка получения манифеста: HTTP $status" }
     $python = Get-Command python.exe -ErrorAction SilentlyContinue
     if (-not $python) { return $false }
-    & $python.Source (Join-Path $PSScriptRoot 'build_delta.py') $Item.Dir $manifest $zip $target | Out-Null
+    $built = & $python.Source (Join-Path $PSScriptRoot 'build_delta.py') $Item.Dir $manifest $zip $target
     if ($LASTEXITCODE -ne 0) { Fail 2 'Не удалось собрать разницу' }
+    $changed = try { ($built | Select-Object -Last 1 | ConvertFrom-Json).changed } catch { '?' }
+    Write-Log ("Источник {0}: передаётся разница — файлов {1}, {2:N1} МБ" -f $Item.Source, $changed,
+               ((Get-Item $zip).Length / 1MB))
     $baseVersion = (Get-Content $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    $targetVersion = (Get-Content $target -Raw -Encoding UTF8 | ConvertFrom-Json).version
     $curl = @('-sS', '-o', $resp, '-w', '%{http_code}', '-X', 'POST',
               '-F', 'wait=1', '-F', "base_version=$baseVersion", '-F', "target_manifest=<$target",
               '-F', "delta_archive=@$zip;type=application/zip")
@@ -237,6 +281,16 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
         Write-Log 'Источник занят; повтор запроса через 5 секунд'
         Start-Sleep -Seconds 5
     } while ($true)
+    if ($status -in @('000', '502', '504')) {
+        # Ответ не дошёл (обрыв сети, прокси): разница могла примениться, а
+        # индексация — идти дальше. Ждём, пока сервер отдаст манифест, и сверяем версию.
+        Write-Log "Ответ на передачу не получен (HTTP $status); проверяю, применилась ли разница"
+        if (Test-DeltaApplied $base $targetVersion $Deadline) {
+            Write-Log "Источник $($Item.Source): разница применена, индексация завершена (ответ на передачу был потерян)"
+            Remove-Item $zip -ErrorAction SilentlyContinue
+            return $true
+        }
+    }
     if ($status -ne '200') { Fail 2 "Ошибка обновления источника: HTTP $status; $body" }
     $json = $body | ConvertFrom-Json
     Write-Log ("Источник {0}: {1}, {2} с; модулей {3}, процедур {4}" -f $Item.Source, $json.status,
@@ -257,6 +311,13 @@ foreach ($item in $Items) {
         # /MIR — зеркало: удалённые в базе файлы удаляются и в Ариадне.
         & robocopy.exe $item.Dir $target /MIR /XF 'Template.*' /XD logs /R:2 /W:5 /NP /NFL /NDL /NJH /NJS | Out-Null
         if ($LASTEXITCODE -ge 8) { Fail 2 "robocopy завершился с кодом $LASTEXITCODE" }
+        # Схемы компоновки — отдельно: /XF исключает все макеты.
+        $srcRoot = (Resolve-Path $item.Dir).Path.TrimEnd('\')
+        foreach ($f in (Get-DcsTemplates $item.Dir)) {
+            $dst = Join-Path $target $f.Substring($srcRoot.Length + 1)
+            New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+            Copy-Item -LiteralPath $f -Destination $dst -Force
+        }
         Invoke-Refresh $item ''
     } elseif (-not $FullTransfer -and -not $TargetRoot) {
         if (Invoke-DeltaRefresh $item $n) { continue }
