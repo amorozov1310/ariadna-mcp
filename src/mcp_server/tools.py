@@ -535,16 +535,18 @@ def _execute_tool_capped(pm: ProjectManager, tool: str, args: dict,
 
 
 def _project_help(pm: ProjectManager, project, version: str = ''):
-    store = pm.platform_help
-    version = version or pm.platform_help_version(project.id if project else None)
+    project_id = project.id if project else None
+    version = version or pm.platform_help_version(project_id)
     try:
-        help_index = store.get(version) if version else None
+        help_index = pm.platform_help_index(project_id, version)
     except ValueError as e:
         return f'Error: {e}'
     if not help_index:
         label = f' {version}' if version else ''
         return (f'Справка платформы{label} не загружена. Добавьте её в Web UI → Настройки → '
-                'Справка платформы. При запуске Ариадна сама находит установленную платформу.')
+                'Справка платформы или для проекта: POST /api/projects/<id>/platform-help '
+                '(shcntx_ru.hbk из каталога bin платформы). При запуске Ариадна сама находит '
+                'установленную платформу.')
     return help_index
 
 

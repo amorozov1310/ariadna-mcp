@@ -96,6 +96,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\Ariadna\update_from_infob
 | `-TimeoutMinutes` | сколько ждать индексацию (по умолчанию 120) |
 | `-Platform` | путь к `1cv8.exe`, если нужна не самая новая платформа |
 | `-SkipDump` | не выгружать — передать то, что уже лежит в `-DumpDir` |
+| `-SkipPlatformHelp` | не отправлять справку платформы (см. ниже) |
+
+### Справка платформы
+
+После обновления индекса робот отправляет в проект справку платформы, которой
+выгружает базу: `shcntx_ru.hbk` и `shquery_ru.hbk` из каталога `bin` (на
+Linux — из каталога платформы). По ней работают `platform_help` и
+`check_platform_calls`. Книги передаются один раз на версию: если у проекта
+уже есть своя справка этой версии, робот её не отправляет. Сбой загрузки
+справки записывается в журнал предупреждением и не меняет код возврата.
+Подробнее — docs/operations.md, «Своя справка проекта».
 
 ### Архивом или в папку
 
@@ -132,7 +143,7 @@ Register-ScheduledTask -TaskName 'Ариадна — обновление myconf
 параметры в виде `--ключ`: `--ariadna-url`, `--project`, `--source`,
 `--file` / `--server`, `--user`, `--extensions`, `--extension-sources`,
 `--dump-dir`, `--target-root`, `--server-dump`, `--platform`,
-`--timeout-minutes`, `--skip-dump`; справка — `--help`. Пароль базы и токен
+`--timeout-minutes`, `--skip-dump`, `--skip-platform-help`; справка — `--help`. Пароль базы и токен
 Ариадны — в переменных `ONEC_PASSWORD` и `ARIADNA_TOKEN`.
 
 Что нужно на машине робота:

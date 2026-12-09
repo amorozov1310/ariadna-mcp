@@ -744,3 +744,118 @@ def test_bash_robot_recovers_when_upload_response_is_lost(tmp_path):
         assert 'ответ на передачу был потерян' in proc.stdout
     finally:
         server.close()
+
+
+class _PlatformHelpServer:
+    """Ариадна для робота: манифеста нет (полная передача), справка проекта
+    запоминается после первой загрузки."""
+
+    def __init__(self):
+        import http.server
+        import threading
+        state = self.state = {'help_posts': [], 'help': set()}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def _json(self, data, status=200):
+                body = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                version = self.path.rsplit('/', 1)[-1]
+                if '/platform-help/' in self.path and version in state['help']:
+                    self._json({'version': version})
+                else:
+                    self._json({'detail': 'нет'}, 404)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                if self.path.endswith('/platform-help'):
+                    fields = {name.decode() for name in
+                              __import__('re').findall(rb'; name="([^"]+)"', body)}
+                    version = body.split(b'name="version"', 1)[1].split(b'\r\n\r\n', 1)[1].split(b'\r\n', 1)[0]
+                    state['help_posts'].append(fields)
+                    state['help'].add(version.decode())
+                    self._json({'version': version.decode(), 'entries': 1})
+                else:
+                    self._json({'status': 'ready', 'duration_sec': 1,
+                                'index': {'total_modules': 1, 'total_procedures': 1}})
+
+        self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self.httpd.server_address[1]}'
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+
+
+def _fake_platform(tmp_path, exe):
+    """Каталог платформы с книгами справки: …/8.3.27.9/bin/1cv8.exe (Windows) или …/8.3.27.9/1cv8."""
+    bin_dir = tmp_path / 'platform' / '8.3.27.9' / ('bin' if exe.endswith('.exe') else '')
+    bin_dir.mkdir(parents=True)
+    (bin_dir / exe).write_bytes(b'')
+    (bin_dir / 'shcntx_ru.hbk').write_bytes(b'context')
+    (bin_dir / 'shquery_ru.hbk').write_bytes(b'query')
+    return bin_dir / exe
+
+
+def _small_dump(tmp_path):
+    config = tmp_path / 'dump' / 'config'
+    config.mkdir(parents=True)
+    (config / 'Configuration.xml').write_text('<x/>', encoding='utf-8')
+    return tmp_path / 'dump'
+
+
+def _assert_help_sent_once(server, runs):
+    for proc, out in runs:
+        assert proc.returncode == 0, out
+    assert server.state['help_posts'] == [{'version', 'context', 'query'}], runs[-1][1]
+    assert server.state['help'] == {'8.3.27.9'}
+
+
+def test_powershell_robot_sends_platform_help_once(tmp_path):
+    if os.name != 'nt' or shutil.which('powershell.exe') is None or shutil.which('curl.exe') is None:
+        pytest.skip('нужны Windows PowerShell и curl.exe')
+    server = _PlatformHelpServer()
+    try:
+        script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.ps1'
+        platform = _fake_platform(tmp_path, '1cv8.exe')
+        dump = _small_dump(tmp_path)
+        runs = []
+        for _ in range(2):
+            proc = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script),
+                                   '-SkipDump', '-FullTransfer', '-DumpDir', str(dump), '-AriadnaUrl', server.url,
+                                   '-Project', 'p', '-Platform', str(platform), '-TimeoutMinutes', '2'],
+                                  capture_output=True, timeout=300)
+            runs.append((proc, proc.stdout.decode('utf-8', 'replace') + proc.stderr.decode('utf-8', 'replace')))
+        _assert_help_sent_once(server, runs)
+    finally:
+        server.close()
+
+
+def test_bash_robot_sends_platform_help_once(tmp_path):
+    if os.name == 'nt' or shutil.which('bash') is None or shutil.which('curl') is None:
+        pytest.skip('нужны bash и curl (POSIX)')
+    server = _PlatformHelpServer()
+    try:
+        script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.sh'
+        platform = _fake_platform(tmp_path, '1cv8')
+        dump = _small_dump(tmp_path)
+        runs = []
+        for _ in range(2):
+            proc = subprocess.run(['bash', str(script), '--skip-dump', '--full', '--dump-dir', str(dump),
+                                   '--ariadna-url', server.url, '--project', 'p', '--platform', str(platform),
+                                   '--timeout-minutes', '2'],
+                                  capture_output=True, text=True, timeout=300)
+            runs.append((proc, proc.stdout + proc.stderr))
+        _assert_help_sent_once(server, runs)
+    finally:
+        server.close()

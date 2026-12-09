@@ -77,6 +77,9 @@ def build_shared_state(data_dir: str):
     Path(data_dir).mkdir(parents=True, exist_ok=True)
     pm = ProjectManager(data_dir, _index_dir())
     pm.token_store = TokenStore(data_dir)
+    # PLATFORM_HELP_SHARED=0: проекту — только своя справка (облако, у
+    # каждого клиента копия с его платформы), общая не подставляется.
+    pm.shared_platform_help = os.environ.get('PLATFORM_HELP_SHARED', '1').strip() != '0'
     pm.token_store.initialize()
     try:
         pm.migrate_index_dir()
