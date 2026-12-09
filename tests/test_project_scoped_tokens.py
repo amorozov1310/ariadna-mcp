@@ -399,3 +399,63 @@ def test_mcp_over_http_applies_token_scope(monkeypatch):
                 assert 'alpha' in both and 'beta' in both
         finally:
             pm.close_all()
+
+
+# ------------------------------------------------ JSON-API токенов (кабинет SaaS)
+
+def test_token_json_api_create_list_revoke(web):
+    manager, client, auth = web
+    resp = client.post('/api/admin/v1/tokens', headers=auth['admin'],
+                       json={'name': 'Робот клиента', 'role': 'user', 'projects': ['alpha']})
+    assert resp.status_code == 201 and resp.headers['cache-control'] == 'no-store'
+    created = resp.json()
+    assert created['token'].startswith('ar_') and created['projects'] == ['alpha']
+    assert created['role'] == 'user' and 'hash' not in created
+    robot = {'Authorization': f"Bearer {created['token']}"}
+    # Новый токен работает и видит только свой проект.
+    assert client.get('/api/projects/alpha/status', headers=robot).status_code == 200
+    assert client.get('/api/projects/beta/status', headers=robot).status_code == 404
+
+    listed = client.get('/api/admin/v1/tokens', params={'project': 'ALPHA'}, headers=auth['admin']).json()
+    names = {t['name'] for t in listed['tokens']}
+    assert 'Робот клиента' in names and 'Другой' not in names and 'Админ' not in names
+    assert listed['enabled'] is True and listed['used'] >= 5
+    assert all('token' not in t and 'hash' not in t for t in listed['tokens'])
+
+    revoked = client.post(f"/api/admin/v1/tokens/{created['id']}/revoke", headers=auth['admin'])
+    assert revoked.status_code == 200 and revoked.json()['id'] == created['id']
+    assert client.get('/api/projects/alpha/status', headers=robot).status_code == 401
+    assert client.post(f"/api/admin/v1/tokens/{created['id']}/revoke", headers=auth['admin']).status_code == 404
+
+
+def test_token_json_api_is_server_admin_only_and_validates(web):
+    _, client, auth = web
+    body = {'name': 'X', 'role': 'user', 'projects': ['alpha']}
+    for who in ('scoped_admin', 'scoped_user'):
+        assert client.post('/api/admin/v1/tokens', headers=auth[who], json=body).status_code == 403
+        assert client.get('/api/admin/v1/tokens', headers=auth[who]).status_code == 403
+    assert client.post('/api/admin/v1/tokens', json=body).status_code == 401
+    bad = [{'name': '', 'role': 'user'}, {'name': 'X', 'role': 'root'},
+           {'name': 'X', 'projects': ['a/b']}, ['not', 'object']]
+    for payload in bad:
+        assert client.post('/api/admin/v1/tokens', headers=auth['admin'], json=payload).status_code == 400
+    assert client.post('/api/admin/v1/tokens', headers={**auth['admin'], 'Content-Type': 'application/json'},
+                       content=b'{').status_code == 400
+
+
+def test_token_json_api_does_not_enable_auth(monkeypatch):
+    """Первый токен включает вход для всех — через API его создать нельзя."""
+    from fastapi.testclient import TestClient
+    from src.web import app as app_module
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ProjectManager(tmpdir)
+        previous = app_module._pm
+        app_module.set_pm(manager)
+        try:
+            client = TestClient(app_module.app, headers=HOST)
+            resp = client.post('/api/admin/v1/tokens', json={'name': 'X'})
+            assert resp.status_code == 409
+            assert not TokenStore(manager.data_dir).enabled()
+        finally:
+            app_module.set_pm(previous)
+            manager.close_all()
