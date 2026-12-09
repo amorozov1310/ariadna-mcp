@@ -631,7 +631,8 @@ def test_robot_scripts_send_dcs_templates_and_survive_lost_response():
     assert 'slim_tar "$archive" "$dir"' in bash and '--filter="merge $LOG_DIR/rsync_dcs.lst"' in bash
     assert '|| post_status=000' in bash and 'delta_applied "$base" "$target_version" "$deadline"' in bash
     assert '$dcs.Contains($_.FullName)' in powershell and 'Get-DcsTemplates $item.Dir' in powershell
-    assert "if ($status -in @('000', '502', '504'))" in powershell
+    assert 'if (Test-LostResponse $status)' in powershell and r"$Status -match '^1\d\d$'" in powershell
+    assert 'lost_response "$post_status"' in bash and '^(000|1[0-9][0-9]|502|504)$' in bash
     assert 'Test-DeltaApplied $base $targetVersion $Deadline' in powershell
 
 
@@ -643,3 +644,103 @@ def test_bash_robot_python_one_liners_compile():
     assert len(snippets) >= 5
     for code in snippets:
         compile(code, 'update_from_infobase.sh', 'exec')
+
+
+class _LostResponseServer:
+    """Сервер, который принимает разницу после «100 Continue» и закрывает соединение без ответа —
+    как прокси, оборвавший молчащее соединение во время индексации. Манифест после этого — уже целевой."""
+
+    def __init__(self):
+        import http.server
+        import threading
+        state = self.state = {'version': 'v0', 'posts': 0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def _json(self, data):
+                body = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path.endswith('/manifest'):
+                    self._json({'version': state['version'], 'templates': 'dcs', 'files': {}})
+                elif self.path.endswith('/status'):
+                    self._json({'status': 'ready'})
+                else:
+                    self.send_error(404)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                state['posts'] += 1
+                # Целевая версия — из поля target_manifest многочастной формы.
+                marker = b'name="target_manifest"'
+                tail = body[body.index(marker):]
+                start = tail.index(b'{')
+                target, _ = json.JSONDecoder().raw_decode(tail[start:].decode('utf-8', 'replace'))
+                state['version'] = target['version']
+                self.close_connection = True          # ответа нет: соединение просто закрывается
+
+        self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self.httpd.server_address[1]}'
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+
+
+def _robot_dump(tmp_path):
+    config = tmp_path / 'dump' / 'config'
+    (config / 'CommonModules' / 'Общий' / 'Ext').mkdir(parents=True)
+    (config / 'Configuration.xml').write_text('<x/>', encoding='utf-8')
+    (config / 'CommonModules' / 'Общий' / 'Ext' / 'Module.bsl').write_text('Процедура А() КонецПроцедуры',
+                                                                         encoding='utf-8')
+    # Архив больше 1 МБ: curl отправляет «Expect: 100-continue» и получает «100 Continue» —
+    # без этого обрыв выглядит как 000, а не как 100 (случай из жизни).
+    (config / 'CommonModules' / 'Общий' / 'Ext' / 'Big.bsl').write_text(os.urandom(1_500_000).hex(), encoding='utf-8')
+    return tmp_path / 'dump'
+
+
+def test_powershell_robot_recovers_when_upload_response_is_lost(tmp_path):
+    """HTTP 100 без итогового ответа: робот сверяет манифест и завершается успешно."""
+    if os.name != 'nt' or shutil.which('powershell.exe') is None or shutil.which('curl.exe') is None \
+            or shutil.which('python.exe') is None:
+        pytest.skip('нужны Windows PowerShell, curl.exe и python.exe')
+    server = _LostResponseServer()
+    try:
+        script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.ps1'
+        proc = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script),
+                               '-SkipDump', '-DumpDir', str(_robot_dump(tmp_path)), '-AriadnaUrl', server.url,
+                               '-Project', 'p', '-TimeoutMinutes', '2'],
+                              capture_output=True, timeout=300)
+        out = proc.stdout.decode('utf-8', 'replace') + proc.stderr.decode('utf-8', 'replace')
+        assert server.state['posts'] == 1, out
+        assert proc.returncode == 0, out
+        log = next((tmp_path / 'dump' / 'logs').glob('update_*.log')).read_text(encoding='utf-8-sig')
+        assert 'ответ на передачу был потерян' in log
+    finally:
+        server.close()
+
+
+def test_bash_robot_recovers_when_upload_response_is_lost(tmp_path):
+    if os.name == 'nt' or shutil.which('bash') is None or shutil.which('python3') is None \
+            or shutil.which('curl') is None:
+        pytest.skip('нужны bash, curl и python3 (POSIX)')
+    server = _LostResponseServer()
+    try:
+        script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.sh'
+        proc = subprocess.run(['bash', str(script), '--skip-dump', '--dump-dir', str(_robot_dump(tmp_path)),
+                               '--ariadna-url', server.url, '--project', 'p', '--timeout-minutes', '2'],
+                              capture_output=True, text=True, timeout=300)
+        assert server.state['posts'] == 1, proc.stdout + proc.stderr
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert 'ответ на передачу был потерян' in proc.stdout
+    finally:
+        server.close()

@@ -195,9 +195,27 @@ function New-SlimZip([string]$Dir, [string]$ZipPath) {
     } finally { $zip.Dispose() }
 }
 
+function Test-LostResponse([string]$Status) {
+    # Ответ не дошёл: обрыв (000), промежуточный 1xx («100 Continue» без итогового ответа —
+    # прокси закрыл молчащее соединение, пока сервер применял выгрузку и индексировал), 502/504.
+    return ($Status -in @('000', '502', '504') -or $Status -match '^1\d\d$')
+}
+
+function Get-ManifestVersion([string]$Base) {
+    # Версия манифеста источника; $null — манифест недоступен (идёт индексация — 409, старый сервер — 404).
+    $check = Join-Path $LogDir 'manifest_check.json'
+    $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
+    $code = & curl.exe -sS -o $check -w '%{http_code}' --max-time 60 @auth "$Base/manifest"
+    if ($code -ne '200') { return $null }
+    try { return (Get-Content $check -Raw -Encoding UTF8 | ConvertFrom-Json).version } catch { return $null }
+}
+
 function Invoke-Refresh($Item, [string]$ZipPath) {
-    $url = "$AriadnaUrl/api/projects/$([uri]::EscapeDataString($Project))/sources/$([uri]::EscapeDataString($Item.Source))/refresh"
+    $base = "$AriadnaUrl/api/projects/$([uri]::EscapeDataString($Project))/sources/$([uri]::EscapeDataString($Item.Source))"
+    $url = "$base/refresh"
     $resp = Join-Path $LogDir 'ariadna_response.json'
+    # Версия до передачи: по её смене видно, что архив применён, если ответ потеряется.
+    $before = if ($ZipPath) { Get-ManifestVersion $base } else { $null }
     $curl = @('-sS', '-o', $resp, '-w', '%{http_code}', '-X', 'POST',
               '-F', 'wait=1', '-F', "timeout=$($TimeoutMinutes * 60)",
               '--max-time', "$($TimeoutMinutes * 60 + 600)")
@@ -205,6 +223,27 @@ function Invoke-Refresh($Item, [string]$ZipPath) {
     if ($ZipPath) { $curl += @('-F', "xml_archive=@$ZipPath;type=application/zip") }
     $status = & curl.exe @curl $url
     $body = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
+    if ((Test-LostResponse $status) -and $before) {
+        Write-Log "Ответ на передачу не получен (HTTP $status); проверяю, применилась ли выгрузка"
+        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $same = 0
+        while ($stopwatch.Elapsed.TotalMinutes -lt $TimeoutMinutes) {
+            $version = Get-ManifestVersion $base
+            if ($version -and $version -ne $before) {
+                $projectUrl = $base -replace '/sources/[^/]+$', ''
+                $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
+                $state = & curl.exe -sS --max-time 60 @auth "$projectUrl/status" | ConvertFrom-Json
+                if ($state.status -eq 'ready') {
+                    Write-Log "Источник «$($Item.Source)»: выгрузка применена, индексация завершена (ответ на передачу был потерян)"
+                    return
+                }
+                break
+            }
+            # Та же версия дольше двух минут — архив не применён.
+            if ($version) { $same++; if ($same -ge 8) { break } }
+            Start-Sleep -Seconds 15
+        }
+    }
     if ($status -ne '200') { Fail 2 "Ариадна ответила $status на обновление источника «$($Item.Source)»: $body" }
     $json = $body | ConvertFrom-Json
     Write-Log ("Источник «{0}»: {1}, {2} с; модулей {3}, процедур {4}" -f $Item.Source, $json.status,
@@ -281,7 +320,7 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
         Write-Log 'Источник занят; повтор запроса через 5 секунд'
         Start-Sleep -Seconds 5
     } while ($true)
-    if ($status -in @('000', '502', '504')) {
+    if (Test-LostResponse $status) {
         # Ответ не дошёл (обрыв сети, прокси): разница могла примениться, а
         # индексация — идти дальше. Ждём, пока сервер отдаст манифест, и сверяем версию.
         Write-Log "Ответ на передачу не получен (HTTP $status); проверяю, применилась ли разница"

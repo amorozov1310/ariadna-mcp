@@ -183,6 +183,20 @@ slim_tar() {
     rm -f "$list"
 }
 
+lost_response() {
+    # Ответ не дошёл: обрыв (000), промежуточный 1xx («100 Continue» без итогового ответа —
+    # прокси закрыл молчащее соединение, пока сервер применял выгрузку и индексировал), 502/504.
+    [[ "$1" =~ ^(000|1[0-9][0-9]|502|504)$ ]]
+}
+
+manifest_version() {
+    # Версия манифеста источника $1; пусто — манифест недоступен (индексация — 409, старый сервер — 404).
+    local check="$LOG_DIR/manifest_check.json" code
+    code="$(curl -sS --max-time 60 -o "$check" -w '%{http_code}' "${auth[@]}" "$1/manifest")" || code=000
+    [ "$code" = 200 ] || return 0
+    sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p' "$check" | head -n 1
+}
+
 delta_applied() {
     # Ответ на передачу потерян: ждём, пока сервер отдаст манифест (во время
     # индексации — 409), и сверяем его версию с целевой; затем статус проекта.
@@ -203,14 +217,38 @@ delta_applied() {
 
 refresh() {
     local sid="$1" archive="$2"
-    local url="$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/sources/$(urlencode "$sid")/refresh"
+    local base="$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/sources/$(urlencode "$sid")"
+    local url="$base/refresh"
     local resp="$LOG_DIR/ariadna_response.json"
+    local auth=()
+    [ -n "${ARIADNA_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $ARIADNA_TOKEN")
+    # Версия до передачи: по её смене видно, что архив применён, если ответ потеряется.
+    local before=''
+    [ -n "$archive" ] && before="$(manifest_version "$base")"
     local curl_args=(-sS -o "$resp" -w '%{http_code}' -X POST -F wait=1 -F "timeout=$((TIMEOUT_MIN * 60))"
                      --max-time $((TIMEOUT_MIN * 60 + 600)))
     [ -n "${ARIADNA_TOKEN:-}" ] && curl_args+=(-H "Authorization: Bearer $ARIADNA_TOKEN")
     [ -n "$archive" ] && curl_args+=(-F "xml_archive=@$archive;type=application/gzip")
     local status
-    status="$(curl "${curl_args[@]}" "$url")" || fail 2 "нет связи с Ариадной ($url)"
+    status="$(curl "${curl_args[@]}" "$url")" || status="${status:-000}"
+    if lost_response "$status" && [ -n "$before" ]; then
+        log "Ответ на передачу не получен (HTTP $status); проверяю, применилась ли выгрузка"
+        local deadline=$((SECONDS + TIMEOUT_MIN * 60)) same=0 version
+        while [ "$SECONDS" -lt "$deadline" ]; do
+            version="$(manifest_version "$base")"
+            if [ -n "$version" ] && [ "$version" != "$before" ]; then
+                if curl -sS --max-time 60 "${auth[@]}" "${base%/sources/*}/status" | grep -q '"status" *: *"ready"'; then
+                    log "Источник «$sid»: выгрузка применена, индексация завершена (ответ на передачу был потерян)"
+                    return 0
+                fi
+                break
+            fi
+            # Та же версия дольше двух минут — архив не применён.
+            if [ -n "$version" ]; then same=$((same + 1)); [ "$same" -ge 8 ] && break; fi
+            sleep 15
+        done
+    fi
+    [ "$status" = 000 ] && fail 2 "нет связи с Ариадной ($url)"
     [ "$status" = 200 ] || fail 2 "Ариадна ответила $status на обновление источника «$sid»: $(cat "$resp" 2>/dev/null)"
     local summary
     summary="$(python3 - "$resp" 2>/dev/null <<'PY'
@@ -275,7 +313,7 @@ delta_refresh() {
         log "Источник занят; повтор через 5 секунд"
         sleep 5
     done
-    if [ "$post_status" = 000 ] || [ "$post_status" = 502 ] || [ "$post_status" = 504 ]; then
+    if lost_response "$post_status"; then
         log "Ответ на передачу не получен (HTTP $post_status); проверяю, применилась ли разница"
         if delta_applied "$base" "$target_version" "$deadline"; then
             log "Источник $sid: разница применена, индексация завершена (ответ на передачу был потерян)"
