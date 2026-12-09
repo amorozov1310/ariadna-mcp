@@ -166,7 +166,7 @@ def project_settings(request: Request, project_id: str, tab: str = 'data', edit:
         "project": project,
         # «Опасная зона» — только администратору; участнику по такой ссылке — «Данные».
         "tab": tab if tab in SETTINGS_TABS and (tab != 'danger' or is_admin(request)) else 'data',
-        "platform_versions": [v["version"] for v in pm.platform_help.versions()] if tab == "general" else [],
+        "platform_versions": pm.platform_help_versions(project_id) if tab == "general" else [],
         "edit_source": next((s for s in project.sources if s.id == edit), None),
         "index_error": pm.index_error(project_id) if project.status == 'error' else '',
     })
@@ -185,7 +185,7 @@ async def update_project_meta(
         changes = {'name': name, 'description': description}
         if 'platform_version' in await request.form():
             if platform_version and platform_version != pm.get_project(project_id).platform_version:
-                if not pm.platform_help.get(platform_version):
+                if not pm.platform_help_index(project_id, platform_version):
                     raise HTTPException(400, 'Справка выбранной версии ещё не загружена')
             changes['platform_version'] = platform_version
         pm.update_project(project_id, **changes)

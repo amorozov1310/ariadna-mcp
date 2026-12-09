@@ -448,6 +448,13 @@ class ProjectManager:
                 except OSError:
                     logger.exception("Не удалось записать список мигрированных файлов справки")
         self.platform_help = PlatformHelpStore(help_root)
+        # Своя справка проекта (копия с платформы клиента) — в каталоге его
+        # индекса и удаляется вместе с проектом. Общая справка установки
+        # подставляется проекту без своей копии, пока это разрешено
+        # (PLATFORM_HELP_SHARED=0 в облаке — у каждого клиента только своя).
+        self.shared_platform_help = True
+        self._project_help_stores: dict[str, PlatformHelpStore] = {}
+        self._project_help_lock = threading.Lock()
         self.projects_dir = self.data_dir / 'projects'
         self.registry_path = self.data_dir / 'projects.json'
         self._db_pool: OrderedDict[str, Database] = OrderedDict()
@@ -3021,9 +3028,47 @@ class ProjectManager:
             ).fetchone()
         return bool(row and row[0])
 
+    def project_help_store(self, project_id: str) -> PlatformHelpStore:
+        """Справка, загруженная для самого проекта: <каталог индекса>/platform-help/<версия>/help.db."""
+        project_id = self.get_project(project_id).id
+        root = self._index_path(project_id).parent / 'platform-help'
+        with self._project_help_lock:
+            store = self._project_help_stores.get(project_id)
+            if store is None or store.root != root:
+                store = self._project_help_stores[project_id] = PlatformHelpStore(root)
+            return store
+
     def platform_help_version(self, project_id: str | None = None) -> str:
-        version = self.get_project(project_id).platform_version if project_id else ''
-        return version or self.platform_help.newest()
+        """Версия справки проекта: выбранная в проекте, иначе новейшая своя,
+        иначе (если общая справка разрешена) новейшая общая."""
+        if project_id:
+            project = self.get_project(project_id)
+            if project.platform_version:
+                return project.platform_version
+            own = self.project_help_store(project.id).newest()
+            if own or not self.shared_platform_help:
+                return own
+        return self.platform_help.newest()
+
+    def platform_help_index(self, project_id: str | None, version: str):
+        """Индекс справки версии для проекта: своя копия, затем общая."""
+        if not version:
+            return None
+        if project_id:
+            own = self.project_help_store(project_id).get(version)
+            if own is not None or not self.shared_platform_help:
+                return own
+        return self.platform_help.get(version)
+
+    def platform_help_versions(self, project_id: str | None = None) -> list[str]:
+        """Версии справки, доступные проекту (свои и общие), новые сверху."""
+        from .platform_help import version_key
+        versions = set()
+        if project_id:
+            versions.update(v['version'] for v in self.project_help_store(project_id).versions())
+        if not project_id or self.shared_platform_help:
+            versions.update(v['version'] for v in self.platform_help.versions())
+        return sorted(versions, key=version_key, reverse=True)
 
     def platform_report_roots(self, project_id: str) -> tuple[Path, ...]:
         """Каталоги других зарегистрированных проектов — защита очистки архивов
@@ -3095,13 +3140,13 @@ class ProjectManager:
                 current.name = f'platform-check-warm-{project_id if specific else version or "auto"}'
                 try:
                     project = self.get_project(project_id)
-                    newest = self.platform_help.newest()
-                    target = (project.platform_version if specific else version) or newest
+                    effective = self.platform_help_version(project.id)
+                    target = (project.platform_version if specific else version) or effective
                     if (project.status != 'ready'
                             or (not specific and not version and project.platform_version)
-                            or (project.platform_version or newest) != target):
+                            or effective != target):
                         continue
-                    index = self.platform_help.get(target) if target else None
+                    index = self.platform_help_index(project.id, target)
                     if index is None:
                         continue
                     with self.project_pin(project.id):
@@ -3897,7 +3942,7 @@ class ProjectManager:
             for attempt in range(2):
                 try:
                     version = self.platform_help_version(project_id)
-                    index = self.platform_help.get(version) if version else None
+                    index = self.platform_help_index(project_id, version)
                     if index is None:
                         break
                     if attempt == 0:
@@ -3966,7 +4011,7 @@ class ProjectManager:
             # проверки платформы не застаёт «отчёт готовится» от хвоста прогрева.
             try:
                 version = self.platform_help_version(project_id)
-                index = self.platform_help.get(version) if version else None
+                index = self.platform_help_index(project_id, version)
                 if index is not None:
                     with self.project_pin(project_id):
                         warm_ready_report(self.get_search(project_id), index, self.platform_mode(project_id),

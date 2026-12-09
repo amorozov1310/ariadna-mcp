@@ -18,6 +18,10 @@
        берёт запросы отчётов.
     3. Ариадна переиндексирует источник и ждёт окончания:
        POST /api/projects/<проект>/sources/<источник>/delta.
+    4. Справка платформы (shcntx_ru.hbk, shquery_ru.hbk из каталога bin
+       платформы) — своя копия проекта для platform_help и проверки вызовов
+       платформы: один раз на версию, POST /api/projects/<проект>/platform-help.
+       Сбой не влияет на код возврата; -SkipPlatformHelp — не отправлять.
 
     Проект и его источники (основная конфигурация, расширения) заранее
     создаёт администратор Ариадны. Подробно — docs/update.md.
@@ -75,7 +79,9 @@ param(
     [string]$Token = $env:ARIADNA_TOKEN,
     [int]$TimeoutMinutes = 120,
     # Не выгружать — взять то, что уже лежит в DumpDir (выгрузку сделали иначе)
-    [switch]$SkipDump
+    [switch]$SkipDump,
+    # Не отправлять справку платформы (синтакс-помощник) из каталога bin платформы
+    [switch]$SkipPlatformHelp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -338,6 +344,35 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
     return $true
 }
 
+function Send-PlatformHelp {
+    # Своя копия справки клиента: книги платформы, которой выгружается база.
+    # Отправляется один раз на версию; сбой не мешает обновлению индекса.
+    if ($SkipPlatformHelp -or -not $Platform) { return }
+    $bin = Split-Path -Parent $Platform
+    $version = Split-Path -Leaf (Split-Path -Parent $bin)
+    $context = Join-Path $bin 'shcntx_ru.hbk'
+    if ($version -notmatch '^\d+(\.\d+){3}$' -or -not (Test-Path $context)) {
+        Write-Log "Справка платформы не отправлена: нет shcntx_ru.hbk в $bin"
+        return
+    }
+    $url = "$AriadnaUrl/api/projects/$([uri]::EscapeDataString($Project))/platform-help"
+    $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
+    $code = & curl.exe -sS -o NUL -w '%{http_code}' --max-time 60 @auth "$url/$version"
+    if ($code -eq '200') { return }
+    Write-Log "Отправка справки платформы $version в Ариадну"
+    $resp = Join-Path $LogDir 'platform_help_response.json'
+    $form = @('-F', "version=$version", '-F', "context=@$context")
+    $query = Join-Path $bin 'shquery_ru.hbk'
+    if (Test-Path $query) { $form += @('-F', "query=@$query") }
+    $code = & curl.exe -sS -o $resp -w '%{http_code}' -X POST --max-time 1800 @auth @form $url
+    if ($code -eq '200') {
+        Write-Log "Справка платформы $version загружена"
+    } else {
+        $body = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
+        Write-Log "ПРЕДУПРЕЖДЕНИЕ: справка платформы не загружена (HTTP $code): $body"
+    }
+}
+
 $n = 0
 foreach ($item in $Items) {
     $n++
@@ -376,5 +411,6 @@ foreach ($item in $Items) {
         Remove-Item $zip -ErrorAction SilentlyContinue
     }
 }
+Send-PlatformHelp
 Write-Log 'Готово: индекс Ариадны обновлён'
 exit 0

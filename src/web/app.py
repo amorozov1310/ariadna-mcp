@@ -62,6 +62,7 @@ def get_pm() -> ProjectManager:
     if _pm is None:
         data_dir = os.environ.get('DATA_DIR', '/data')
         _pm = ProjectManager(data_dir, os.environ.get('INDEX_DIR') or None)
+        _pm.shared_platform_help = os.environ.get('PLATFORM_HELP_SHARED', '1').strip() != '0'
     return _pm
 
 

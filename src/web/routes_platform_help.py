@@ -1,4 +1,6 @@
-"""Управление общей для проектов справкой платформы в настройках сервера."""
+"""Справка платформы: общая для проектов (настройки сервера, администратор)
+и своя у проекта — копия с платформы клиента, загружается по токену проекта
+(робот выгрузки, кабинет). Своя справка проекта важнее общей."""
 
 import logging
 import shutil
@@ -8,8 +10,8 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 from zipfile import BadZipFile
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
@@ -17,7 +19,8 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
 from ..core import platform_help as ph
-from .app import get_pm, templates
+from ..core.project_manager import REGISTRY_WRITE_BLOCKED_TEXT, RegistryWriteBlocked
+from .app import get_pm, registry_writable, templates
 
 router = APIRouter()
 logger = logging.getLogger('ariadna')
@@ -36,9 +39,13 @@ async def _request_stream(request: Request, limit: int):
 
 
 class _HelpMultipartParser(MultiPartParser):
-    def __init__(self, request: Request, limit: int):
+    def __init__(self, request: Request, limit: int, *,
+                 files: frozenset[str] = frozenset({'context', 'query', 'index'}),
+                 fields: frozenset[str] = frozenset({'version'})):
         super().__init__(request.headers, _request_stream(request, limit),
-                         max_files=3, max_fields=1, max_part_size=1024)
+                         max_files=len(files), max_fields=len(fields), max_part_size=1024)
+        self._allowed_files = files
+        self._allowed_fields = fields
         self._file_fields: set[str] = set()
         self._file_size = 0
 
@@ -46,11 +53,11 @@ class _HelpMultipartParser(MultiPartParser):
         super().on_headers_finished()
         part = self._current_part
         if part.file is None:
-            if part.field_name != 'version':
+            if part.field_name not in self._allowed_fields:
                 raise MultiPartException(f'неожиданное поле формы: {part.field_name}')
             return
         name = part.field_name
-        if name not in {'context', 'query', 'index'}:
+        if name not in self._allowed_files:
             raise MultiPartException(f'неожиданное файловое поле: {name}')
         if name in self._file_fields:
             raise MultiPartException(f'повторяющееся файловое поле: {name}')
@@ -182,3 +189,134 @@ def remove_help(version: str):
     except (ValueError, OSError) as e:
         return _back(error=str(e))
     return _back(message=f'Справка {version} удалена.')
+
+
+# --- Своя справка проекта ---------------------------------------------------
+
+_PROJECT_HELP = '/api/projects/{project_id}/platform-help'
+
+
+def _project_listing(project_id: str) -> dict:
+    pm = get_pm()
+    project = pm.get_project(project_id)
+    store = pm.project_help_store(project.id)
+    status = store.status()
+    return {
+        'project': project.id,
+        'version': pm.platform_help_version(project.id),
+        'selected': project.platform_version,
+        'own': [{key: value for key, value in item.items() if not key.startswith('_')}
+                for item in store.versions()],
+        'shared': pm.shared_platform_help,
+        'building': status['building'],
+        'errors': status['errors'],
+    }
+
+
+def _not_found(project_id: str):
+    return JSONResponse({'detail': f'проект {project_id} не найден'}, status_code=404)
+
+
+@router.get(_PROJECT_HELP)
+def project_help(project_id: str):
+    """Справка проекта: своя загруженная, выбранная и действующая версии."""
+    try:
+        return _project_listing(project_id)
+    except KeyError:
+        return _not_found(project_id)
+
+
+@router.get(_PROJECT_HELP + '/{version}')
+def project_help_version(project_id: str, version: str):
+    """200 — у проекта есть своя актуальная справка версии, 404 — нужно загрузить
+    (робот выгрузки отправляет книги только в этом случае)."""
+    pm = get_pm()
+    try:
+        store = pm.project_help_store(pm.get_project(project_id).id)
+    except KeyError:
+        return _not_found(project_id)
+    item = next((v for v in store.versions() if v['version'] == version), None)
+    if item is None or item['stale'] or item['corrupt']:
+        return JSONResponse({'detail': f'справка {version} у проекта не загружена'}, status_code=404)
+    return {key: value for key, value in item.items() if not key.startswith('_')}
+
+
+def _install_project_upload(project_id: str, form: FormData) -> dict:
+    pm = get_pm()
+    project = pm.get_project(project_id)
+    version = str(form.get('version', '')).strip()
+    if not version:
+        raise ValueError('укажите версию платформы (поле version), например 8.3.27.2170')
+    context, query = form.get('context'), form.get('query')
+    if not (isinstance(context, UploadFile) and context.filename):
+        raise ValueError('приложите shcntx_ru.hbk из каталога bin платформы (поле context)')
+    query_data = query.file.read() if isinstance(query, UploadFile) and query.filename else None
+    result = pm.project_help_store(project.id).build_from_bytes(
+        version, context.file.read(), query_data, origin='загружено для проекта')
+    # По умолчанию загруженная версия становится версией проекта: робот
+    # отправляет справку той платформы, на которой работает база.
+    if str(form.get('select', '1')).strip() != '0' and project.platform_version != version:
+        pm.update_project(project.id, platform_version=version)
+    pm.warm_platform_checks(project_id=project.id)
+    return {'version': version, 'entries': result.get('entries', 0), 'project': project.id}
+
+
+@router.post(_PROJECT_HELP, dependencies=[Depends(registry_writable)], openapi_extra={
+    'requestBody': {'content': {'multipart/form-data': {'schema': {
+        'type': 'object',
+        'required': ['version', 'context'],
+        'properties': {
+            'version': {'type': 'string'},
+            'select': {'type': 'string', 'default': '1'},
+            'context': {'type': 'string', 'format': 'binary'},
+            'query': {'type': 'string', 'format': 'binary'},
+        },
+    }}}},
+})
+async def upload_project_help(request: Request, project_id: str):
+    """Загрузить справку платформы клиента (shcntx_ru.hbk, shquery_ru.hbk) для проекта."""
+    try:
+        get_pm().get_project(project_id)
+    except KeyError:
+        return _not_found(project_id)
+    try:
+        limit = 2 * ph.MAX_UPLOAD_BYTES + _MULTIPART_OVERHEAD
+        if int(request.headers.get('content-length', '0') or 0) > limit:
+            return JSONResponse({'detail': _REQUEST_SIZE_ERROR}, status_code=413)
+        media_type = request.headers.get('content-type', '').partition(';')[0].strip().lower()
+        if media_type != 'multipart/form-data':
+            return JSONResponse({'detail': 'ожидается multipart/form-data'}, status_code=400)
+        form = await _HelpMultipartParser(request, limit, files=frozenset({'context', 'query'}),
+                                          fields=frozenset({'version', 'select'})).parse()
+        try:
+            result = await run_in_threadpool(_install_project_upload, project_id, form)
+        finally:
+            await form.close()
+    except ClientDisconnect:
+        raise HTTPException(status_code=400, detail='Загрузка справки прервана клиентом.') from None
+    except KeyError:
+        return _not_found(project_id)
+    except (RegistryWriteBlocked, TimeoutError):
+        return JSONResponse({'detail': REGISTRY_WRITE_BLOCKED_TEXT}, status_code=409)
+    except (MultiPartException, ValueError, OSError, BadZipFile, sqlite3.DatabaseError) as e:
+        return JSONResponse({'detail': str(e)}, status_code=400)
+    logger.info('Проект %s: загружена своя справка платформы %s (%s записей)',
+                result['project'], result['version'], result['entries'])
+    return result
+
+
+@router.post(_PROJECT_HELP + '/{version}/delete', dependencies=[Depends(registry_writable)])
+def remove_project_help(project_id: str, version: str):
+    """Удалить свою справку проекта указанной версии."""
+    pm = get_pm()
+    try:
+        project = pm.get_project(project_id)
+        removed = pm.project_help_store(project.id).remove(version)
+    except KeyError:
+        return _not_found(project_id)
+    except (ValueError, OSError) as e:
+        return JSONResponse({'detail': str(e)}, status_code=400)
+    if not removed:
+        return JSONResponse({'detail': f'справка {version} у проекта не загружена'}, status_code=404)
+    pm.warm_platform_checks(project_id=project.id)
+    return {'removed': version, 'project': project.id}

@@ -14,6 +14,10 @@
 #      запросы отчётов.
 #   3. POST /api/projects/<проект>/sources/<источник>/refresh — Ариадна
 #      переиндексирует источник, скрипт ждёт окончания.
+#   4. Справка платформы (shcntx_ru.hbk, shquery_ru.hbk из каталога
+#      платформы) — своя копия проекта для platform_help и проверки вызовов
+#      платформы: один раз на версию, POST /api/projects/<проект>/platform-help.
+#      Сбой не влияет на код возврата; --skip-platform-help — не отправлять.
 #
 # Подробно — docs/update.md. Коды возврата: 0 — обновлено; 1 — ошибка
 # выгрузки; 2 — ошибка передачи или индексации; 3 — ошибка параметров.
@@ -47,13 +51,14 @@ usage() {
   --platform ПУТЬ          путь к 1cv8 (по умолчанию — самая новая в /opt/1cv8)
   --timeout-minutes N      сколько ждать индексацию (по умолчанию 120)
   --skip-dump              не выгружать — передать то, что уже в --dump-dir
+  --skip-platform-help     не отправлять справку платформы (shcntx_ru.hbk)
 Токен Ариадны — переменная ARIADNA_TOKEN (роль user достаточно).
 EOF
 }
 
 ARIADNA_URL='' PROJECT='' SOURCE='main' IB_FILE='' IB_SERVER='' USER_1C=''
 EXTENSIONS='' EXT_SOURCES='' DUMP_DIR='' TARGET_ROOT='' SERVER_DUMP=0
-PLATFORM='' TIMEOUT_MIN=120 SKIP_DUMP=0 FULL_TRANSFER=0
+PLATFORM='' TIMEOUT_MIN=120 SKIP_DUMP=0 FULL_TRANSFER=0 SKIP_HELP=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --ariadna-url) ARIADNA_URL="$2"; shift 2 ;;
@@ -70,6 +75,7 @@ while [ $# -gt 0 ]; do
         --platform) PLATFORM="$2"; shift 2 ;;
         --timeout-minutes) TIMEOUT_MIN="$2"; shift 2 ;;
         --skip-dump) SKIP_DUMP=1; shift ;;
+        --skip-platform-help) SKIP_HELP=1; shift ;;
         --full) FULL_TRANSFER=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Неизвестный параметр: $1 (--help — справка)" >&2; exit 3 ;;
@@ -361,5 +367,33 @@ for item in "${ITEMS[@]}"; do
         rm -f "$archive"
     fi
 done
+# Своя копия справки клиента: книги платформы, которой выгружается база.
+# Отправляется один раз на версию; сбой не мешает обновлению индекса.
+send_platform_help() {
+    [ "$SKIP_HELP" = 1 ] || [ -z "$PLATFORM" ] && return 0
+    local bin version url code auth=() form=()
+    bin="$(dirname "$PLATFORM")"
+    version="$(basename "$bin")"
+    if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || [ ! -f "$bin/shcntx_ru.hbk" ]; then
+        log "Справка платформы не отправлена: нет shcntx_ru.hbk в $bin"
+        return 0
+    fi
+    [ -n "${ARIADNA_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $ARIADNA_TOKEN")
+    url="$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/platform-help"
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 60 "${auth[@]}" "$url/$version")
+    [ "$code" = 200 ] && return 0
+    log "Отправка справки платформы $version в Ариадну"
+    form=(-F "version=$version" -F "context=@$bin/shcntx_ru.hbk")
+    [ -f "$bin/shquery_ru.hbk" ] && form+=(-F "query=@$bin/shquery_ru.hbk")
+    code=$(curl -sS -o "$LOG_DIR/platform_help_response.json" -w '%{http_code}' -X POST \
+        --max-time 1800 "${auth[@]}" "${form[@]}" "$url")
+    if [ "$code" = 200 ]; then
+        log "Справка платформы $version загружена"
+    else
+        log "ПРЕДУПРЕЖДЕНИЕ: справка платформы не загружена (HTTP $code): $(cat "$LOG_DIR/platform_help_response.json" 2>/dev/null)"
+    fi
+}
+
+send_platform_help
 log 'Готово: индекс Ариадны обновлён'
 exit 0
