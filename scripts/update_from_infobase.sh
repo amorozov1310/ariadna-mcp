@@ -286,7 +286,7 @@ delta_refresh() {
     # Успешен только ответ самого POST: если срок истёк после сборки разницы,
     # POST не выполнялся, и код 200 от GET манифеста обновлением не считается.
     [ "$post_status" = 200 ] || fail 2 "Ошибка обновления источника $sid: HTTP ${post_status:-нет ответа}: $(cat "$resp" 2>/dev/null)"
-    log "Источник $sid: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print("{}, {} с; модулей {}, процедур {}".format(d.get("status"),d.get("duration_sec"),(d.get("index") or {}).get("total_modules"),(d.get("index") or {}).get("total_procedures"))' "$resp")"
+    log "Источник $sid: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print("{}, {} с; модулей {}, процедур {}".format(d.get("status"),d.get("duration_sec"),(d.get("index") or {}).get("total_modules"),(d.get("index") or {}).get("total_procedures")))' "$resp")"
     rm -f "$archive"
     return 0
 }

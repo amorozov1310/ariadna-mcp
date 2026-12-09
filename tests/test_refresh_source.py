@@ -633,3 +633,13 @@ def test_robot_scripts_send_dcs_templates_and_survive_lost_response():
     assert '$dcs.Contains($_.FullName)' in powershell and 'Get-DcsTemplates $item.Dir' in powershell
     assert "if ($status -in @('000', '502', '504'))" in powershell
     assert 'Test-DeltaApplied $base $targetVersion $Deadline' in powershell
+
+
+def test_bash_robot_python_one_liners_compile():
+    """Однострочники python3 -c '…' в Linux-роботе компилируются (опечатка ломает итоговую строку журнала)."""
+    import re
+    bash = (Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.sh').read_text(encoding='utf-8')
+    snippets = re.findall(r"python3 -c '([^']+)'", bash)
+    assert len(snippets) >= 5
+    for code in snippets:
+        compile(code, 'update_from_infobase.sh', 'exec')
