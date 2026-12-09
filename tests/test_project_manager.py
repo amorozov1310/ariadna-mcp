@@ -1,7 +1,7 @@
 """Tests for ProjectManager."""
 
 import sys, os, shutil, json, subprocess, time
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from pathlib import Path
 import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -172,10 +172,30 @@ def test_registration_waits_until_project_file_cleanup_finishes(tmp_path, monkey
     deleting.start()
     assert entered_delete.wait(5)
 
+    # Сигнал «поток регистрации подошёл к замку реестра»: удаление держит этот
+    # замок, пока стоит на паузе, — значит, регистрация точно ждёт, без таймаутов.
+    real_lock = pm._registry_lock
+    creating = None
+
+    class SignallingLock:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def __enter__(self):
+            if current_thread() is creating:
+                create_started.set()
+            return self.lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self.lock.__exit__(*exc)
+
+    monkeypatch.setattr(pm, '_registry_lock', lambda: SignallingLock(real_lock()))
+    outcome = {}
+
     def recreate():
-        create_started.set()
         try:
             pm.create_project('race', 'New')
+            outcome['created'] = True
         except ValueError as exc:
             create_errors.append(exc)
         create_done.set()
@@ -183,12 +203,21 @@ def test_registration_waits_until_project_file_cleanup_finishes(tmp_path, monkey
     creating = Thread(target=recreate)
     creating.start()
     assert create_started.wait(5)
-    assert not create_done.wait(0.1)
+    # Регистрация ждёт замок, который держит удаление: завершиться она не может.
+    assert not create_done.is_set()
     finish_delete.set()
     deleting.join(5)
     creating.join(5)
     assert not deleting.is_alive() and not creating.is_alive()
-    assert create_errors
+    # Кто возьмёт замок первым после паузы — решает планировщик: регистрация
+    # либо получает отказ «ещё удаляется», либо проходит уже после удаления.
+    # Недопустимо одно: новый проект, чьи файлы стёрло удаление.
+    assert not project_reserve.exists()
+    if create_errors:
+        assert 'удаляется' in str(create_errors[0])
+    else:
+        assert outcome.get('created') and pm.get_project('race').name == 'New' and project_dir.is_dir()
+        pm.delete_project('race')
     pm.create_project('race', 'New')
     assert pm.get_project('race').name == 'New'
     assert project_dir.is_dir()
