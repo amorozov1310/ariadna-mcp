@@ -20,13 +20,13 @@ def _ext_zip() -> bytes:
 
 def test_extension_source_is_created_once(web):  # noqa: F811
     pm, client, _ = web
-    r = client.post('/api/projects/p1/sources/РасширениеЗУП/extension', data={'label': '  Доработки  ЗУП '})
-    assert r.status_code == 201 and r.json() == {'project_id': 'p1', 'source_id': 'РасширениеЗУП', 'created': True}
-    source = next(s for s in pm.get_project('p1').sources if s.id == 'РасширениеЗУП')
-    assert source.source_type == 'extension' and source.label == 'Доработки ЗУП'
-    again = client.post('/api/projects/p1/sources/расширениезуп/extension')
+    r = client.post('/api/projects/p1/sources/РасширениеКлиента/extension', data={'label': '  Доработки  отдела '})
+    assert r.status_code == 201 and r.json() == {'project_id': 'p1', 'source_id': 'РасширениеКлиента', 'created': True}
+    source = next(s for s in pm.get_project('p1').sources if s.id == 'РасширениеКлиента')
+    assert source.source_type == 'extension' and source.label == 'Доработки отдела'
+    again = client.post('/api/projects/p1/sources/расширениеклиента/extension')
     assert again.status_code == 200 and again.json()['created'] is False
-    assert again.json()['source_id'] == 'РасширениеЗУП'
+    assert again.json()['source_id'] == 'РасширениеКлиента'
     assert len(pm.get_project('p1').sources) == 2
 
 
@@ -123,7 +123,7 @@ def _dump_with_extensions(tmp_path):
     dump = tmp_path / 'dump'
     (dump / 'config').mkdir(parents=True)
     (dump / 'config' / 'Configuration.xml').write_text('<x/>', encoding='utf-8')
-    for name, synonym in (('РасширениеЗУП', 'Доработки &amp; отчёты'), ('TeseyShell', 'Тесей')):
+    for name, synonym in (('РасширениеКлиента', 'Доработки &amp; отчёты'), ('TeseyShell', 'Тесей')):
         ext = dump / 'ext-all' / name
         (ext / 'CommonModules').mkdir(parents=True)
         (ext / 'Configuration.xml').write_text(
@@ -161,8 +161,8 @@ def test_powershell_robot_sends_all_extensions_except_tesey(tmp_path):
     assert proc.returncode == 0, out
     paths = [p for p, _ in server.calls]
     assert paths == ['/api/projects/p/sources/main/refresh',
-                     '/api/projects/p/sources/РасширениеЗУП/extension',
-                     '/api/projects/p/sources/РасширениеЗУП/refresh'], out
+                     '/api/projects/p/sources/РасширениеКлиента/extension',
+                     '/api/projects/p/sources/РасширениеКлиента/refresh'], out
     label = server.calls[1][1]
     assert 'Доработки & отчёты'.encode() in label and 'не то'.encode() not in label
     assert 'TeseyShell' in out and 'пропущено' in out
@@ -209,7 +209,7 @@ def test_bash_robot_sends_all_extensions_except_tesey(tmp_path):
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out
     assert [p for p, _ in server.calls] == ['/api/projects/p/sources/main/refresh',
-                                           '/api/projects/p/sources/РасширениеЗУП/extension',
-                                           '/api/projects/p/sources/РасширениеЗУП/refresh'], out
+                                           '/api/projects/p/sources/РасширениеКлиента/extension',
+                                           '/api/projects/p/sources/РасширениеКлиента/refresh'], out
     assert 'Доработки & отчёты'.encode() in server.calls[1][1]
     assert 'TeseyShell' in out and 'пропущено' in out
