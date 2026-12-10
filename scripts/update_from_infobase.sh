@@ -345,15 +345,22 @@ delta_refresh() {
     local built
     built="$(python3 "$(dirname "$0")/build_delta.py" "$dir" "$manifest" "$archive" "$target")" \
         || fail 2 'Не удалось собрать разницу'
-    log "Источник $sid: передаётся разница — файлов $(printf '%s' "$built" | python3 -c 'import json,sys;print(json.loads(sys.stdin.read().splitlines()[-1])["changed"])' 2>/dev/null || echo '?'), $(( $(stat -c %s "$archive") / 1048576 )) МБ"
     local base_version target_version
     base_version="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["version"])' "$manifest")" \
         || fail 2 'Не удалось прочитать версию манифеста'
     target_version="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["version"])' "$target")" \
         || fail 2 'Не удалось прочитать версию целевого манифеста'
+    if [ -n "$base_version" ] && [ "$base_version" = "$target_version" ]; then
+        # Файлы в Ариадне те же, что в выгрузке: передавать и переиндексировать нечего.
+        log "Источник $sid: без изменений"
+        rm -f "$archive"
+        return 0
+    fi
+    log "Источник $sid: передаётся разница — файлов $(printf '%s' "$built" | python3 -c 'import json,sys;print(json.loads(sys.stdin.read().splitlines()[-1])["changed"])' 2>/dev/null || echo '?'), $(( $(stat -c %s "$archive") / 1048576 )) МБ"
     while [ "$SECONDS" -lt "$deadline" ]; do
         local remaining=$((deadline - SECONDS))
-        local curl_args=(-sS -o "$resp" -w '%{http_code}' -X POST -F wait=1 -F "timeout=$remaining"
+        # reindex=0: Ариадна только применяет разницу; проект переиндексируется один раз в конце.
+        local curl_args=(-sS -o "$resp" -w '%{http_code}' -X POST -F reindex=0 -F wait=1 -F "timeout=$remaining"
                          -F "base_version=$base_version" -F "target_manifest=<$target"
                          -F "delta_archive=@$archive;type=application/zip"
                          --max-time $((remaining + 60)))
@@ -372,7 +379,8 @@ delta_refresh() {
     if lost_response "$post_status"; then
         log "Ответ на передачу не получен (HTTP $post_status); проверяю, применилась ли разница"
         if delta_applied "$base" "$target_version" "$deadline"; then
-            log "Источник $sid: разница применена, индексация завершена (ответ на передачу был потерян)"
+            NEED_REINDEX=1
+            log "Источник $sid: разница применена (ответ на передачу был потерян)"
             rm -f "$archive"
             return 0
         fi
@@ -380,9 +388,59 @@ delta_refresh() {
     # Успешен только ответ самого POST: если срок истёк после сборки разницы,
     # POST не выполнялся, и код 200 от GET манифеста обновлением не считается.
     [ "$post_status" = 200 ] || fail 2 "Ошибка обновления источника $sid: HTTP ${post_status:-нет ответа}: $(cat "$resp" 2>/dev/null)"
-    log "Источник $sid: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print("{}, {} с; модулей {}, процедур {}".format(d.get("status"),d.get("duration_sec"),(d.get("index") or {}).get("total_modules"),(d.get("index") or {}).get("total_procedures")))' "$resp")"
+    if grep -q '"status": *"applied"' "$resp"; then
+        NEED_REINDEX=1
+        log "Источник $sid: разница принята за $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("duration_sec"))' "$resp") с, индексация — после всех источников"
+    else
+        # Ариадна без reindex=0 (старая версия) индексирует сразу.
+        log "Источник $sid: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print("{}, {} с; модулей {}, процедур {}".format(d.get("status"),d.get("duration_sec"),(d.get("index") or {}).get("total_modules"),(d.get("index") or {}).get("total_procedures")))' "$resp")"
+    fi
     rm -f "$archive"
     return 0
+}
+
+project_state() {
+    # Поле $1 из GET /status проекта; пусто — нет ответа или старая Ариадна.
+    local out="$LOG_DIR/project_status.json" auth=()
+    [ -n "${ARIADNA_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $ARIADNA_TOKEN")
+    [ "$(curl -sS -o "$out" -w '%{http_code}' --max-time 60 "${auth[@]}" \
+        "$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/status" 2>/dev/null)" = 200 ] || return 0
+    python3 -c 'import json,sys; v=json.load(open(sys.argv[1],encoding="utf-8")).get(sys.argv[2]); print("" if v is None else str(v).lower())' "$out" "$1" 2>/dev/null
+}
+
+project_reindex() {
+    # Одна переиндексация проекта после всех источников — если разница принята без
+    # индексации сейчас или в прерванном прошлом запуске (pending_reindex), либо
+    # прошлая индексация закончилась ошибкой.
+    local status pending url resp="$LOG_DIR/reindex_response.json" code auth=() minute=0 start=$SECONDS
+    local limit=$((TIMEOUT_MIN * 60))
+    status="$(project_state status)"
+    [ -z "$status" ] && return 0
+    pending="$(project_state pending_reindex)"
+    [ "${NEED_REINDEX:-0}" = 1 ] || [ "$pending" = true ] || [ "$status" = error ] || return 0
+    [ -n "${ARIADNA_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $ARIADNA_TOKEN")
+    url="$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/reindex"
+    log 'Переиндексация проекта'
+    while :; do
+        code=$(curl -sS -o "$resp" -w '%{http_code}' -X POST --max-time 120 -H 'Accept: application/json' \
+            "${auth[@]}" "$url") || code=000
+        if [ "$code" = 200 ] && ! grep -q already_running "$resp"; then break; fi
+        if { [ "$code" != 200 ] && [ "$code" != 409 ]; } || [ $((SECONDS - start)) -ge "$limit" ]; then
+            fail 2 "Не удалось запустить переиндексацию проекта: HTTP $code: $(cat "$resp" 2>/dev/null)"
+        fi
+        # Идёт другая индексация — дождаться и запустить свою: уже идущая могла
+        # начаться до того, как приняты наши разницы.
+        sleep 10
+    done
+    while :; do
+        sleep 5
+        status="$(project_state status)"
+        [ -n "$status" ] && [ "$status" != indexing ] && break
+        [ $((SECONDS - start)) -ge "$limit" ] && fail 2 "Переиндексация не закончилась за $TIMEOUT_MIN мин"
+        if [ $(((SECONDS - start) / 60)) -gt "$minute" ]; then minute=$(((SECONDS - start) / 60)); echo "  … идёт переиндексация $minute мин"; fi
+    done
+    [ "$status" = ready ] || fail 2 "Переиндексация проекта завершилась ошибкой: $(project_state error)"
+    log "Проект переиндексирован за $((SECONDS - start)) с"
 }
 
 extension_label() {
@@ -411,6 +469,7 @@ confirm_extension_source() {
     return 0
 }
 
+NEED_REINDEX=0
 n=0
 for item in "${ITEMS[@]}"; do
     IFS='|' read -r name dir sid auto <<< "$item"
@@ -471,6 +530,7 @@ send_platform_help() {
     fi
 }
 
+project_reindex
 send_platform_help
 log 'Готово: индекс Ариадны обновлён'
 exit 0

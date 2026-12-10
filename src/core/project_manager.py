@@ -2292,6 +2292,20 @@ class ProjectManager:
     def _source_delta_workspace(self, project_id: str, source_id: str) -> Path:
         return self.projects_dir / project_id / '.source-delta' / source_id
 
+    # Разница принята без индексации (робот передаёт все источники, потом одна
+    # переиндексация проекта). Маркер живёт до успешной полной переиндексации:
+    # если робот прервался, следующий запуск увидит его в /status и доиндексирует.
+    def _pending_reindex_marker(self, project_id: str) -> Path:
+        return self.projects_dir / self._canonical_project_id(project_id) / '.pending-reindex'
+
+    def mark_pending_reindex(self, project_id: str) -> None:
+        marker = self._pending_reindex_marker(project_id)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(datetime.now().isoformat(), encoding='utf-8')
+
+    def pending_reindex(self, project_id: str) -> bool:
+        return self._pending_reindex_marker(project_id).exists()
+
     @contextmanager
     def _source_transaction(self, workspace: Path):
         """R5: единая точка входа в файловый замок транзакции источника.
@@ -4024,6 +4038,9 @@ class ProjectManager:
             project.status = 'ready'
             self._save_project_to_disk(project_id, project)
             self._clear_index_error(project_id)
+            if source_id is None:
+                # Полная переиндексация учла все принятые без индексации разницы.
+                self._pending_reindex_marker(project_id).unlink(missing_ok=True)
             succeeded = True
             return total_stats
 
