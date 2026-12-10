@@ -1,0 +1,215 @@
+"""Источники-расширения, которые создаёт робот выгрузки (POST …/sources/<id>/extension),
+и список частей проекта (GET /api/projects/<id>/sources)."""
+
+import io
+import zipfile
+
+from src.auth import TokenStore
+from tests.license_helper import install_team_license
+from tests.test_refresh_source import FIXTURES, web  # noqa: F401  (web — фикстура)
+
+
+def _ext_zip() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        for f in (FIXTURES / 'xml_ru').rglob('*'):
+            if f.is_file():
+                z.write(f, f.relative_to(FIXTURES / 'xml_ru').as_posix())
+    return buf.getvalue()
+
+
+def test_extension_source_is_created_once(web):  # noqa: F811
+    pm, client, _ = web
+    r = client.post('/api/projects/p1/sources/РасширениеЗУП/extension', data={'label': '  Доработки  ЗУП '})
+    assert r.status_code == 201 and r.json() == {'project_id': 'p1', 'source_id': 'РасширениеЗУП', 'created': True}
+    source = next(s for s in pm.get_project('p1').sources if s.id == 'РасширениеЗУП')
+    assert source.source_type == 'extension' and source.label == 'Доработки ЗУП'
+    again = client.post('/api/projects/p1/sources/расширениезуп/extension')
+    assert again.status_code == 200 and again.json()['created'] is False
+    assert again.json()['source_id'] == 'РасширениеЗУП'
+    assert len(pm.get_project('p1').sources) == 2
+
+
+def test_extension_source_refuses_main_bad_name_and_limit(web, monkeypatch):  # noqa: F811
+    pm, client, _ = web
+    assert client.post('/api/projects/p1/sources/main/extension').status_code == 409
+    assert client.post('/api/projects/p1/sources/bad name/extension').status_code == 400
+    assert client.post('/api/projects/нет/sources/x/extension').status_code == 404
+    from src.web import routes_update
+    monkeypatch.setattr(routes_update, '_MAX_EXTENSION_SOURCES', 1)
+    assert client.post('/api/projects/p1/sources/e1/extension').status_code == 201
+    r = client.post('/api/projects/p1/sources/e2/extension')
+    assert r.status_code == 409 and 'предел' in r.json()['detail']
+
+
+def test_new_extension_source_takes_first_full_upload(web):  # noqa: F811
+    pm, client, _ = web
+    client.post('/api/projects/p1/sources/ext1/extension')
+    r = client.post('/api/projects/p1/sources/ext1/refresh', data={'wait': '1', 'timeout': '60'},
+                    files={'xml_archive': ('ext.zip', _ext_zip(), 'application/zip')})
+    assert r.status_code == 200 and r.json()['status'] == 'ready', r.text
+    listing = client.get('/api/projects/p1/sources').json()
+    by_id = {s['id']: s for s in listing['sources']}
+    assert by_id['main']['source_type'] == 'main' and by_id['ext1']['source_type'] == 'extension'
+    assert by_id['ext1']['modules'] > 0 and by_id['ext1']['objects'] > 0 and by_id['ext1']['has_dump']
+    assert by_id['main']['modules'] > 0 and by_id['ext1']['indexed_at']
+
+
+def test_project_token_may_create_extension_only_in_own_project(web, monkeypatch):  # noqa: F811
+    pm, client, _ = web
+    pm.create_project('p2', 'p2')
+    install_team_license(monkeypatch, pm.data_dir)
+    store = TokenStore(pm.data_dir)
+    store.create('Админ', 'admin')
+    _, robot = store.create('Робот p1', 'user', projects=['p1'])
+    auth = {'Authorization': f'Bearer {robot}'}
+    assert client.post('/api/projects/p1/sources/ext1/extension').status_code == 401
+    assert client.post('/api/projects/p1/sources/ext1/extension', headers=auth).status_code == 201
+    assert client.get('/api/projects/p1/sources', headers=auth).status_code == 200
+    assert client.post('/api/projects/p2/sources/ext1/extension', headers=auth).status_code in (403, 404)
+    assert client.get('/api/projects/p2/sources', headers=auth).status_code in (403, 404)
+    # Основная часть и прочие источники через Web UI — по-прежнему только admin.
+    assert client.post('/api/projects/p1/sources', headers=auth,
+                       data={'source_id': 'x', 'label': 'x', 'source_type': 'main'}).status_code == 403
+    assert client.post('/api/projects/p1/sources/ext1/delete', headers=auth).status_code == 403
+
+
+class _RecordingAriadna:
+    """Ариадна для робота: запоминает запросы; манифеста нет — полная передача."""
+
+    def __init__(self, ensure_status=201):
+        import http.server
+        import threading
+        import urllib.parse
+        calls = self.calls = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def _json(self, data, status=200):
+                import json
+                body = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self._json({'detail': 'нет'}, 404)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                path = urllib.parse.unquote(self.path)
+                calls.append((path, body))
+                if path.endswith('/extension'):
+                    self._json({'created': ensure_status == 201}, ensure_status)
+                else:
+                    self._json({'status': 'ready', 'duration_sec': 1,
+                                'index': {'total_modules': 1, 'total_procedures': 1}})
+
+        self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self.httpd.server_address[1]}'
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+
+
+def _dump_with_extensions(tmp_path):
+    dump = tmp_path / 'dump'
+    (dump / 'config').mkdir(parents=True)
+    (dump / 'config' / 'Configuration.xml').write_text('<x/>', encoding='utf-8')
+    for name, synonym in (('РасширениеЗУП', 'Доработки &amp; отчёты'), ('TeseyShell', 'Тесей')):
+        ext = dump / 'ext-all' / name
+        (ext / 'CommonModules').mkdir(parents=True)
+        (ext / 'Configuration.xml').write_text(
+            '<MetaDataObject xmlns:v8="v8"><Configuration><Properties><Name>' + name + '</Name><Synonym><v8:item>'
+            '<v8:lang>ru</v8:lang><v8:content>' + synonym + '</v8:content></v8:item></Synonym></Properties>'
+            '<ChildObjects><Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>не то</v8:content></v8:item>'
+            '</Synonym></ChildObjects></Configuration></MetaDataObject>', encoding='utf-8')
+    return dump
+
+
+def _run_ps_robot(server, dump, *extra):
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+    import pytest
+    if os.name != 'nt' or shutil.which('powershell.exe') is None or shutil.which('curl.exe') is None:
+        pytest.skip('нужны Windows PowerShell и curl.exe')
+    script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.ps1'
+    proc = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script),
+                           '-SkipDump', '-FullTransfer', '-SkipPlatformHelp', '-DumpDir', str(dump),
+                           '-AriadnaUrl', server.url, '-Project', 'p', '-TimeoutMinutes', '2', *extra],
+                          capture_output=True, timeout=300)
+    # Консоль PowerShell — в кодировке OEM; журнал робота — UTF-8.
+    log = ''.join(f.read_text(encoding='utf-8-sig') for f in sorted((dump / 'logs').glob('update_*.log')))
+    return proc, log + proc.stderr.decode('utf-8', 'replace')
+
+
+def test_powershell_robot_sends_all_extensions_except_tesey(tmp_path):
+    server = _RecordingAriadna()
+    try:
+        proc, out = _run_ps_robot(server, _dump_with_extensions(tmp_path))
+    finally:
+        server.close()
+    assert proc.returncode == 0, out
+    paths = [p for p, _ in server.calls]
+    assert paths == ['/api/projects/p/sources/main/refresh',
+                     '/api/projects/p/sources/РасширениеЗУП/extension',
+                     '/api/projects/p/sources/РасширениеЗУП/refresh'], out
+    label = server.calls[1][1]
+    assert 'Доработки & отчёты'.encode() in label and 'не то'.encode() not in label
+    assert 'TeseyShell' in out and 'пропущено' in out
+
+
+def test_powershell_robot_skips_extension_when_source_unavailable(tmp_path):
+    server = _RecordingAriadna(ensure_status=403)
+    try:
+        proc, out = _run_ps_robot(server, _dump_with_extensions(tmp_path))
+    finally:
+        server.close()
+    assert proc.returncode == 0, out
+    assert [p for p, _ in server.calls if p.endswith('/refresh')] == ['/api/projects/p/sources/main/refresh']
+    assert 'ПРЕДУПРЕЖДЕНИЕ' in out
+
+
+def test_powershell_robot_no_extensions_flag(tmp_path):
+    server = _RecordingAriadna()
+    try:
+        proc, out = _run_ps_robot(server, _dump_with_extensions(tmp_path), '-NoExtensions')
+    finally:
+        server.close()
+    assert proc.returncode == 0, out
+    assert [p for p, _ in server.calls] == ['/api/projects/p/sources/main/refresh']
+
+
+def test_bash_robot_sends_all_extensions_except_tesey(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+    import pytest
+    if os.name == 'nt' or shutil.which('bash') is None or shutil.which('curl') is None:
+        pytest.skip('нужны bash и curl (POSIX)')
+    server = _RecordingAriadna()
+    dump = _dump_with_extensions(tmp_path)
+    try:
+        script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.sh'
+        proc = subprocess.run(['bash', str(script), '--skip-dump', '--full', '--skip-platform-help',
+                               '--dump-dir', str(dump), '--ariadna-url', server.url, '--project', 'p',
+                               '--timeout-minutes', '2'], capture_output=True, text=True, timeout=300)
+    finally:
+        server.close()
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert [p for p, _ in server.calls] == ['/api/projects/p/sources/main/refresh',
+                                           '/api/projects/p/sources/РасширениеЗУП/extension',
+                                           '/api/projects/p/sources/РасширениеЗУП/refresh'], out
+    assert 'Доработки & отчёты'.encode() in server.calls[1][1]
+    assert 'TeseyShell' in out and 'пропущено' in out

@@ -4,8 +4,9 @@ scripts/update_from_infobase.ps1) — одним запросом: при нео
 
 Выгрузку можно не передавать: робот сам положил обновлённые файлы в папку
 источника (общая папка, robocopy) — тогда это «переиндексировать и дождаться».
-Роль user достаточно: заменяются файлы существующего источника, проекты и
-источники не создаются и не удаляются.
+Роль user достаточно: заменяются файлы существующего источника; проекты и
+основная конфигурация не создаются и не удаляются, источник-расширение робот
+создаёт сам (…/sources/<id>/extension).
 """
 
 import asyncio
@@ -216,3 +217,85 @@ async def refresh_source_delta(request: Request, project_id: str, source_id: str
         raise HTTPException(400, f'Разница не применена: {e}') from e
     return await _reindex_source(pm, project_id, source_id, str(form.get('wait', '1')),
                                  timeout, started, deadline)
+
+
+# Источники-расширения создаёт сам робот выгрузки (токен проекта, роль user):
+# расширения базы он находит при выгрузке (-AllExtensions). Основная
+# конфигурация и проекты по-прежнему создаются только администратором.
+_MAX_EXTENSION_SOURCES = int(os.environ.get('ARIADNA_MAX_EXTENSION_SOURCES', '50'))
+_MAX_LABEL = 200
+
+
+@router.post('/api/projects/{project_id}/sources/{source_id}/extension',
+             dependencies=[Depends(registry_writable)])
+async def ensure_extension_source(project_id: str, source_id: str, label: str = Form('')):
+    """Создать источник-расширение, если его нет. 201 — создан, 200 — уже был.
+
+    Источник с тем же именем, но другого типа (основная конфигурация) — 409:
+    робот не должен подменять основную конфигурацию расширением."""
+    pm = get_pm()
+    try:
+        project = pm.get_project(project_id)
+    except KeyError:
+        raise HTTPException(404, f"Проект «{project_id}» не найден") from None
+
+    def existing_response(p):
+        found = next((s for s in p.sources if s.id.casefold() == source_id.casefold()), None)
+        if found is None:
+            return None
+        if (found.source_type or 'main') != 'extension':
+            raise HTTPException(409, f"Источник «{found.id}» есть, но это не расширение")
+        return JSONResponse({'project_id': p.id, 'source_id': found.id, 'created': False})
+
+    response = existing_response(project)
+    if response is not None:
+        return response
+    if sum(1 for s in project.sources if s.source_type == 'extension') >= _MAX_EXTENSION_SOURCES:
+        raise HTTPException(409, f'В проекте уже {_MAX_EXTENSION_SOURCES} расширений — предел')
+    text = ' '.join((label or '').split())[:_MAX_LABEL] or source_id
+    try:
+        source = await run_in_threadpool(pm.add_source, project.id, source_id, text, source_type='extension')
+    except (RegistryWriteBlocked, TimeoutError) as e:
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
+    except (ValueError, KeyError) as e:
+        # Параллельный запуск успел создать тот же источник — это не ошибка.
+        response = existing_response(pm.get_project(project.id))
+        if response is not None:
+            return response
+        raise HTTPException(400, str(e)) from e
+    return JSONResponse({'project_id': project.id, 'source_id': source.id, 'created': True}, status_code=201)
+
+
+@router.get('/api/projects/{project_id}/sources', dependencies=[Depends(project_read_lease)])
+async def project_sources(project_id: str):
+    """Части проекта (основная конфигурация, расширения): тип, когда индексировалась,
+    сколько объектов и модулей в индексе — для кабинета клиента и робота."""
+    pm = get_pm()
+    try:
+        project = pm.get_project(project_id)
+    except KeyError:
+        raise HTTPException(404, f"Проект «{project_id}» не найден") from None
+
+    def counts() -> dict:
+        result: dict = {}
+        try:
+            with pm.read_lease(project.id) as db:
+                conn = db.read_conn()
+                for table, key in (('metadata_objects', 'objects'), ('modules', 'modules')):
+                    for row in conn.execute(f'SELECT source_id, COUNT(*) FROM {table} GROUP BY source_id'):
+                        result.setdefault(row[0], {})[key] = row[1]
+                for row in conn.execute('SELECT id, indexed_at FROM sources'):
+                    result.setdefault(row[0], {})['indexed_at'] = row[1] or ''
+        except Exception:
+            return {}
+        return result
+
+    stats = await run_in_threadpool(counts)
+    sources = []
+    for s in project.sources:
+        own = stats.get(s.id, {})
+        sources.append({'id': s.id, 'label': s.label, 'source_type': s.source_type or 'main',
+                        'indexed_at': own.get('indexed_at') or s.indexed_at or '',
+                        'has_dump': bool(s.xml_path), 'objects': own.get('objects', 0),
+                        'modules': own.get('modules', 0)})
+    return JSONResponse({'project_id': project.id, 'status': project.status, 'sources': sources})

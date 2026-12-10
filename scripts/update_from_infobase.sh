@@ -18,6 +18,10 @@
 #      платформы) — своя копия проекта для platform_help и проверки вызовов
 #      платформы: один раз на версию, POST /api/projects/<проект>/platform-help.
 #      Сбой не влияет на код возврата; --skip-platform-help — не отправлять.
+#   Расширения: без --extensions выгружаются все расширения базы
+#   (-AllExtensions), кроме --exclude-extensions (по умолчанию TeseyShell —
+#   расширение помощника); источник-расширение в проекте робот создаёт сам
+#   (POST …/sources/<имя>/extension). --no-extensions — без расширений.
 #
 # Подробно — docs/update.md. Коды возврата: 0 — обновлено; 1 — ошибка
 # выгрузки; 2 — ошибка передачи или индексации; 3 — ошибка параметров.
@@ -41,7 +45,9 @@ usage() {
   --file КАТАЛОГ           файловая база                  } одно из двух
   --server 'сервер\база'   серверная база                 }
   --user ИМЯ               пользователь базы; пароль — ONEC_PASSWORD
-  --extensions 'А,Б'       расширения через запятую
+  --extensions 'А,Б'       расширения через запятую (без ключа — все расширения базы)
+  --exclude-extensions 'А,Б'  какие расширения не выгружать (по умолчанию TeseyShell)
+  --no-extensions          не выгружать расширения
   --extension-sources 'А=src1,Б=src2'   источники Ариадны для расширений
                            (по умолчанию — имя расширения)
   --dump-dir КАТАЛОГ       постоянный каталог выгрузки (обязательно)
@@ -59,6 +65,7 @@ EOF
 ARIADNA_URL='' PROJECT='' SOURCE='main' IB_FILE='' IB_SERVER='' USER_1C=''
 EXTENSIONS='' EXT_SOURCES='' DUMP_DIR='' TARGET_ROOT='' SERVER_DUMP=0
 PLATFORM='' TIMEOUT_MIN=120 SKIP_DUMP=0 FULL_TRANSFER=0 SKIP_HELP=0
+EXCLUDE_EXT='TeseyShell' NO_EXT=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --ariadna-url) ARIADNA_URL="$2"; shift 2 ;;
@@ -69,6 +76,8 @@ while [ $# -gt 0 ]; do
         --user) USER_1C="$2"; shift 2 ;;
         --extensions) EXTENSIONS="$2"; shift 2 ;;
         --extension-sources) EXT_SOURCES="$2"; shift 2 ;;
+        --exclude-extensions) EXCLUDE_EXT="$2"; shift 2 ;;
+        --no-extensions) NO_EXT=1; shift ;;
         --dump-dir) DUMP_DIR="$2"; shift 2 ;;
         --target-root) TARGET_ROOT="$2"; shift 2 ;;
         --server-dump) SERVER_DUMP=1; shift ;;
@@ -109,26 +118,45 @@ if [ "$SKIP_DUMP" = 0 ]; then
     [ -x "$PLATFORM" ] || fail 3 'не найден 1cv8 — укажите --platform'
 fi
 
-# Что выгружаем: «имя расширения|каталог|источник»; основная конфигурация — без имени.
-ITEMS=("|$DUMP_DIR/config|$SOURCE")
-IFS=',' read -r -a EXT_LIST <<< "$EXTENSIONS"
-for ext in "${EXT_LIST[@]}"; do
-    ext="$(echo "$ext" | xargs)"; [ -z "$ext" ] && continue
-    sid="$ext"
+# Что выгружаем: «имя расширения|каталог|источник|найдено само»; основная конфигурация — без имени.
+ITEMS=("|$DUMP_DIR/config|$SOURCE|0")
+ext_source() {
+    # Источник Ариадны для расширения $1: из --extension-sources или само имя.
+    local sid="$1" pair name value
     IFS=',' read -r -a PAIRS <<< "$EXT_SOURCES"
     for pair in "${PAIRS[@]}"; do
         [ -z "$(echo "$pair" | xargs)" ] && continue
         case "$pair" in *=*) ;; *) fail 3 "--extension-sources: ожидается «Имя=источник», получено «$pair»" ;; esac
         name="$(echo "${pair%%=*}" | xargs)"; value="$(echo "${pair#*=}" | xargs)"
-        [ "$name" = "$ext" ] && sid="$value"
+        [ "$name" = "$1" ] && sid="$value"
     done
-    ITEMS+=("$ext|$DUMP_DIR/ext/$ext|$sid")
+    printf '%s' "$sid"
+}
+IFS=',' read -r -a EXT_LIST <<< "$EXTENSIONS"
+EXPLICIT_EXT=0
+for ext in "${EXT_LIST[@]}"; do
+    ext="$(echo "$ext" | xargs)"; [ -z "$ext" ] && continue
+    EXPLICIT_EXT=1
+    ITEMS+=("$ext|$DUMP_DIR/ext/$ext|$(ext_source "$ext")|0")
 done
+# Все расширения базы — в отдельный каталог: он выгружается заново каждый раз,
+# чтобы удалённое из базы расширение не передавалось дальше.
+AUTO_EXT=0
+[ "$NO_EXT" = 0 ] && [ "$EXPLICIT_EXT" = 0 ] && AUTO_EXT=1
+ALL_EXT_DIR="$DUMP_DIR/ext-all"
+excluded() {
+    local item
+    IFS=',' read -r -a EXCL <<< "$EXCLUDE_EXT"
+    for item in "${EXCL[@]}"; do [ "$(echo "$item" | xargs)" = "$1" ] && return 0; done
+    return 1
+}
 
 # ---------------------------------------------------------------- выгрузка
 dump() {
+    # $1 — имя расширения (пусто — конфигурация, * — все расширения), $2 — каталог.
     local name="$1" dir="$2" what='конфигурацию' mode='полная'
     [ -n "$name" ] && what="расширение «$name»"
+    [ "$name" = '*' ] && what='все расширения базы'
     mkdir -p "$dir"
     local out="$LOG_DIR/designer.log" result="$LOG_DIR/designer_result.txt"
     rm -f "$result"
@@ -137,9 +165,13 @@ dump() {
     [ -n "$USER_1C" ] && args+=(/N "$USER_1C")
     [ -n "${ONEC_PASSWORD:-}" ] && args+=(/P "$ONEC_PASSWORD")
     args+=(/DisableStartupDialogs /DisableStartupMessages /DumpConfigToFiles "$dir")
-    [ -n "$name" ] && args+=(-Extension "$name")
+    if [ "$name" = '*' ]; then
+        args+=(-AllExtensions)
+    elif [ -n "$name" ]; then
+        args+=(-Extension "$name")
+    fi
     # -update требует ConfigDumpInfo.xml прошлой выгрузки: без него — полная.
-    if [ -f "$dir/ConfigDumpInfo.xml" ]; then args+=(-update -force); mode='только изменения'; fi
+    if [ "$name" != '*' ] && [ -f "$dir/ConfigDumpInfo.xml" ]; then args+=(-update -force); mode='только изменения'; fi
     [ "$SERVER_DUMP" = 1 ] && args+=(-Server)
     args+=(/Out "$out" /DumpResult "$result")
     log "Выгрузка: $what ($mode)"
@@ -154,13 +186,31 @@ dump() {
     [ -f "$result" ] && res="$(tr -d '[:space:]\357\273\277' < "$result")"
     if [ "$code" != 0 ] || [ "$res" != 0 ]; then
         [ -f "$out" ] && tail -n 30 "$out" | while IFS= read -r line; do log "  1С: $line"; done
+        if [ "$name" = '*' ]; then
+            # Сбой выгрузки расширений не останавливает обновление основной конфигурации.
+            log "ПРЕДУПРЕЖДЕНИЕ: расширения не выгружены (код $code, результат «$res»); обновляется только основная конфигурация"
+            rm -rf "$dir"
+            return 0
+        fi
         fail 1 "выгрузка не удалась: $what, код $code, результат «$res». Журнал Конфигуратора: $out"
     fi
 }
 
 if [ "$SKIP_DUMP" = 0 ]; then
     log "Платформа: $PLATFORM"
-    for item in "${ITEMS[@]}"; do IFS='|' read -r name dir sid <<< "$item"; dump "$name" "$dir"; done
+    for item in "${ITEMS[@]}"; do IFS='|' read -r name dir sid auto <<< "$item"; dump "$name" "$dir"; done
+    if [ "$AUTO_EXT" = 1 ]; then rm -rf "$ALL_EXT_DIR"; dump '*' "$ALL_EXT_DIR"; fi
+fi
+if [ "$AUTO_EXT" = 1 ] && [ -d "$ALL_EXT_DIR" ]; then
+    found=''
+    for dir in "$ALL_EXT_DIR"/*/; do
+        dir="${dir%/}"; ext="$(basename "$dir")"
+        [ -f "$dir/Configuration.xml" ] || continue
+        if excluded "$ext"; then log "Расширение «$ext» пропущено"; continue; fi
+        ITEMS+=("$ext|$dir|$(ext_source "$ext")|1")
+        found="${found:+$found, }$ext"
+    done
+    log "Расширения базы: ${found:-нет}"
 fi
 
 # ---------------------------------------------------------------- передача и индексация
@@ -335,10 +385,37 @@ delta_refresh() {
     return 0
 }
 
+extension_label() {
+    # Синоним расширения (ru) из Configuration.xml — до списка объектов; пусто, если нет.
+    python3 - "$1/Configuration.xml" <<'PY' 2>/dev/null || true
+import html, re, sys
+text = open(sys.argv[1], encoding='utf-8-sig').read().split('<ChildObjects>', 1)[0]
+m = re.search(r'<Synonym>\s*<v8:item>\s*<v8:lang>ru</v8:lang>\s*<v8:content>([^<]*)</v8:content>', text)
+print(html.unescape(m.group(1)).strip() if m else '')
+PY
+}
+
+confirm_extension_source() {
+    # Источник-расширение в проекте: создаётся, если его нет. Код 1 — передавать нельзя.
+    local name="$1" dir="$2" sid="$3" auto="$4" code auth=() resp="$LOG_DIR/extension_response.json"
+    local label_file="$LOG_DIR/extension_label.txt"
+    extension_label "$dir" > "$label_file"
+    [ -n "${ARIADNA_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $ARIADNA_TOKEN")
+    code=$(curl -sS -o "$resp" -w '%{http_code}' -X POST --max-time 120 "${auth[@]}" -F "label=<$label_file" \
+        "$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/sources/$(urlencode "$sid")/extension")
+    [ "$code" = 201 ] && log "Источник-расширение «$sid» создан в проекте"
+    { [ "$code" = 200 ] || [ "$code" = 201 ]; } && return 0
+    log "ПРЕДУПРЕЖДЕНИЕ: источник для расширения «$name» недоступен (HTTP $code): $(cat "$resp" 2>/dev/null)"
+    # Явно перечисленные расширения (--extensions) передаются как раньше: источник мог создать администратор.
+    [ "$auto" = 1 ] && return 1
+    return 0
+}
+
 n=0
 for item in "${ITEMS[@]}"; do
-    IFS='|' read -r name dir sid <<< "$item"
+    IFS='|' read -r name dir sid auto <<< "$item"
     n=$((n + 1))
+    if [ -n "$name" ] && ! confirm_extension_source "$name" "$dir" "$sid" "$auto"; then continue; fi
     [ -f "$dir/Configuration.xml" ] || fail 2 "в $dir нет выгрузки (Configuration.xml)"
     if [ -n "$TARGET_ROOT" ]; then
         target="$TARGET_ROOT/$sid/xml"
