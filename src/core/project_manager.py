@@ -84,7 +84,7 @@ def _validate_source_id(source_id: str) -> None:
     if (not isinstance(source_id, str) or not source_id or len(source_id) > PROJECT_ID_MAX_LENGTH
             or len(source_id.encode('utf-8')) > PROJECT_ID_MAX_LENGTH
             or not all(c.isalnum() or c in '-_' for c in source_id)):
-        raise ValueError(f"Недопустимый source_id: '{source_id}'. Допустимы до {PROJECT_ID_MAX_LENGTH} букв, цифр, дефисы и подчёркивания.")
+        raise ValueError(f"Недопустимый source_id: '{source_id}'. Допустимы буквы, цифры, дефисы и подчёркивания, не длиннее {PROJECT_ID_MAX_LENGTH} байт в UTF-8 (около 30 русских букв).")
 
 
 def _missing_source_error(project_id: str, source_id: str) -> str:

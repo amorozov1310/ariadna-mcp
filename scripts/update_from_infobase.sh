@@ -120,9 +120,30 @@ fi
 
 # Что выгружаем: «имя расширения|каталог|источник|найдено само»; основная конфигурация — без имени.
 ITEMS=("|$DUMP_DIR/config|$SOURCE|0")
+source_id_for() {
+    # Источник Ариадны для расширения: само имя, если влезает в 64 байта UTF-8 (≈30 русских
+    # букв); иначе начало имени + «_» + 6 знаков SHA-256 полного имени — тот же при каждом
+    # запуске. Правило то же, что в update_from_infobase.ps1.
+    python3 - "$1" <<'PY' 2>/dev/null || printf '%s' "$1"
+import hashlib, sys
+name = sys.argv[1]
+raw = name.encode('utf-8')
+if len(raw) <= 64:
+    print(name, end='')
+else:
+    prefix = ''
+    for c in name:
+        if len((prefix + c).encode('utf-8')) > 57:
+            break
+        prefix += c
+    print(prefix + '_' + hashlib.sha256(raw).hexdigest()[:6], end='')
+PY
+}
+
 ext_source() {
-    # Источник Ариадны для расширения $1: из --extension-sources или само имя.
-    local sid="$1" pair name value
+    # Источник Ариадны для расширения $1: из --extension-sources или по имени (source_id_for).
+    local sid pair name value
+    sid="$(source_id_for "$1")"
     IFS=',' read -r -a PAIRS <<< "$EXT_SOURCES"
     for pair in "${PAIRS[@]}"; do
         [ -z "$(echo "$pair" | xargs)" ] && continue
@@ -458,6 +479,8 @@ confirm_extension_source() {
     local name="$1" dir="$2" sid="$3" auto="$4" code auth=() resp="$LOG_DIR/extension_response.json"
     local label_file="$LOG_DIR/extension_label.txt"
     extension_label "$dir" > "$label_file"
+    # Без синонима — полное имя расширения: идентификатор источника бывает укорочен.
+    [ -s "$label_file" ] && [ -n "$(tr -d '[:space:]' < "$label_file")" ] || printf '%s' "$name" > "$label_file"
     [ -n "${ARIADNA_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $ARIADNA_TOKEN")
     code=$(curl -sS -o "$resp" -w '%{http_code}' -X POST --max-time 120 "${auth[@]}" -F "label=<$label_file" \
         "$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/sources/$(urlencode "$sid")/extension")

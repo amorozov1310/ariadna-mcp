@@ -213,3 +213,79 @@ def test_bash_robot_sends_all_extensions_except_tesey(tmp_path):
                                            '/api/projects/p/sources/РасширениеКлиента/refresh'], out
     assert 'Доработки & отчёты'.encode() in server.calls[1][1]
     assert 'TeseyShell' in out and 'пропущено' in out
+
+
+LONG_EXT = 'zerОценочныеОбязательстваПоСотрудникам'
+
+
+def _expected_source_id(name):
+    import hashlib
+    raw = name.encode('utf-8')
+    if len(raw) <= 64:
+        return name
+    prefix = ''
+    for c in name:
+        if len((prefix + c).encode('utf-8')) > 57:
+            break
+        prefix += c
+    return prefix + '_' + hashlib.sha256(raw).hexdigest()[:6]
+
+
+def _dump_with_long_extension(tmp_path):
+    dump = tmp_path / 'dump'
+    (dump / 'config').mkdir(parents=True)
+    (dump / 'config' / 'Configuration.xml').write_text('<x/>', encoding='utf-8')
+    ext = dump / 'ext-all' / LONG_EXT
+    ext.mkdir(parents=True)
+    (ext / 'Configuration.xml').write_text('<MetaDataObject><Configuration><Properties><Name>' + LONG_EXT
+                                           + '</Name><Synonym/></Properties></Configuration></MetaDataObject>',
+                                           encoding='utf-8')
+    return dump
+
+
+def _check_long(server, out):
+    sid = _expected_source_id(LONG_EXT)
+    assert len(sid.encode('utf-8')) <= 64 and sid != LONG_EXT
+    assert [p for p, _ in server.calls] == ['/api/projects/p/sources/main/refresh',
+                                           f'/api/projects/p/sources/{sid}/extension',
+                                           f'/api/projects/p/sources/{sid}/refresh'], out
+    assert LONG_EXT.encode() in server.calls[1][1]       # подпись — полное имя расширения
+
+
+def test_long_extension_name_gets_valid_source_id():
+    from src.core.project_manager import _validate_source_id
+    sid = _expected_source_id(LONG_EXT)
+    _validate_source_id(sid)
+    assert _expected_source_id('Короткое') == 'Короткое'
+
+
+def test_powershell_robot_shortens_long_extension_name(tmp_path):
+    server = _RecordingAriadna()
+    try:
+        proc, out = _run_ps_robot(server, _dump_with_long_extension(tmp_path))
+    finally:
+        server.close()
+    assert proc.returncode == 0, out
+    _check_long(server, out)
+
+
+def test_bash_robot_shortens_long_extension_name(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+    import pytest
+    if os.name == 'nt' or shutil.which('bash') is None or shutil.which('curl') is None \
+            or shutil.which('python3') is None:
+        pytest.skip('нужны bash, curl и python3 (POSIX)')
+    server = _RecordingAriadna()
+    dump = _dump_with_long_extension(tmp_path)
+    try:
+        script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.sh'
+        proc = subprocess.run(['bash', str(script), '--skip-dump', '--full', '--skip-platform-help',
+                               '--dump-dir', str(dump), '--ariadna-url', server.url, '--project', 'p',
+                               '--timeout-minutes', '2'], capture_output=True, text=True, timeout=300)
+    finally:
+        server.close()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    _check_long(server, proc.stdout)

@@ -137,9 +137,25 @@ foreach ($pair in ($ExtensionSources | ForEach-Object { $_ -split ',' } | Where-
     }
     $extMap[$kv[0].Trim()] = $kv[1].Trim()
 }
+function Get-SourceId([string]$Name) {
+    # Источник Ариадны для расширения: само имя, если влезает в 64 байта UTF-8 (≈30 русских
+    # букв); иначе начало имени + «_» + 6 знаков SHA-256 полного имени — тот же при каждом
+    # запуске. Правило то же, что в update_from_infobase.sh.
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    if ($utf8.GetByteCount($Name) -le 64) { return $Name }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $hash = -join ($sha.ComputeHash($utf8.GetBytes($Name))[0..2] | ForEach-Object { $_.ToString('x2') })
+    $prefix = ''
+    foreach ($c in $Name.ToCharArray()) {
+        if ($utf8.GetByteCount($prefix + $c) -gt 57) { break }
+        $prefix += $c
+    }
+    return "${prefix}_$hash"
+}
+
 $Items = @([pscustomobject]@{ Name = ''; Dir = (Join-Path $DumpDir 'config'); Source = $Source })
 foreach ($ext in $Extensions) {
-    $sid = if ($extMap.ContainsKey($ext)) { $extMap[$ext] } else { $ext }
+    $sid = if ($extMap.ContainsKey($ext)) { $extMap[$ext] } else { Get-SourceId $ext }
     $Items += [pscustomobject]@{ Name = $ext; Dir = (Join-Path $DumpDir "ext\$ext"); Source = $sid; Auto = $false }
 }
 $ExcludeExtensions = @($ExcludeExtensions | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -210,7 +226,7 @@ if ($AutoExtensions -and (Test-Path $AllExtDir)) {
     foreach ($dir in (Get-ChildItem -LiteralPath $AllExtDir -Directory | Sort-Object Name)) {
         if (-not (Test-Path (Join-Path $dir.FullName 'Configuration.xml'))) { continue }
         if ($ExcludeExtensions -contains $dir.Name) { Write-Log "Расширение «$($dir.Name)» пропущено"; continue }
-        $sid = if ($extMap.ContainsKey($dir.Name)) { $extMap[$dir.Name] } else { $dir.Name }
+        $sid = if ($extMap.ContainsKey($dir.Name)) { $extMap[$dir.Name] } else { Get-SourceId $dir.Name }
         $Items += [pscustomobject]@{ Name = $dir.Name; Dir = $dir.FullName; Source = $sid; Auto = $true }
     }
     $found = @($Items | Where-Object { $_.Auto } | ForEach-Object { $_.Name })
@@ -476,7 +492,10 @@ function Confirm-ExtensionSource($Item) {
     $resp = Join-Path $LogDir 'extension_response.json'
     $labelFile = Join-Path $LogDir 'extension_label.txt'
     # Подпись — из файла в UTF-8: аргументы curl.exe в Windows PowerShell 5.1 идут в ANSI.
-    [System.IO.File]::WriteAllText($labelFile, (Get-ExtensionLabel $Item.Dir), (New-Object System.Text.UTF8Encoding $false))
+    # Без синонима — полное имя расширения: идентификатор источника бывает укорочен.
+    $label = Get-ExtensionLabel $Item.Dir
+    if (-not $label) { $label = $Item.Name }
+    [System.IO.File]::WriteAllText($labelFile, $label, (New-Object System.Text.UTF8Encoding $false))
     $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
     $code = & curl.exe -sS -o $resp -w '%{http_code}' -X POST --max-time 120 @auth -F "label=<$labelFile" $url
     if ($code -eq '201') { Write-Log "Источник-расширение «$($Item.Source)» создан в проекте" }
