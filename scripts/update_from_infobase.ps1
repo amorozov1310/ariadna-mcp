@@ -355,11 +355,18 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
     $built = & $python.Source (Join-Path $PSScriptRoot 'build_delta.py') $Item.Dir $manifest $zip $target
     if ($LASTEXITCODE -ne 0) { Fail 2 'Не удалось собрать разницу' }
     $changed = try { ($built | Select-Object -Last 1 | ConvertFrom-Json).changed } catch { '?' }
-    Write-Log ("Источник {0}: передаётся разница — файлов {1}, {2:N1} МБ" -f $Item.Source, $changed,
-               ((Get-Item $zip).Length / 1MB))
     $baseVersion = (Get-Content $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).version
     $targetVersion = (Get-Content $target -Raw -Encoding UTF8 | ConvertFrom-Json).version
-    $curl = @('-sS', '-o', $resp, '-w', '%{http_code}', '-X', 'POST',
+    if ($baseVersion -and $baseVersion -eq $targetVersion) {
+        # Файлы в Ариадне те же, что в выгрузке: передавать и переиндексировать нечего.
+        Write-Log "Источник $($Item.Source): без изменений"
+        Remove-Item $zip -ErrorAction SilentlyContinue
+        return $true
+    }
+    Write-Log ("Источник {0}: передаётся разница — файлов {1}, {2:N1} МБ" -f $Item.Source, $changed,
+               ((Get-Item $zip).Length / 1MB))
+    # reindex=0: Ариадна только применяет разницу; проект переиндексируется один раз в конце.
+    $curl = @('-sS', '-o', $resp, '-w', '%{http_code}', '-X', 'POST', '-F', 'reindex=0',
               '-F', 'wait=1', '-F', "base_version=$baseVersion", '-F', "target_manifest=<$target",
               '-F', "delta_archive=@$zip;type=application/zip")
     if ($Token) { $curl += @('-H', "Authorization: Bearer $Token") }
@@ -383,17 +390,74 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
         # индексация — идти дальше. Ждём, пока сервер отдаст манифест, и сверяем версию.
         Write-Log "Ответ на передачу не получен (HTTP $status); проверяю, применилась ли разница"
         if (Test-DeltaApplied $base $targetVersion $Deadline) {
-            Write-Log "Источник $($Item.Source): разница применена, индексация завершена (ответ на передачу был потерян)"
+            $script:NeedReindex = $true
+            Write-Log "Источник $($Item.Source): разница применена (ответ на передачу был потерян)"
             Remove-Item $zip -ErrorAction SilentlyContinue
             return $true
         }
     }
     if ($status -ne '200') { Fail 2 "Ошибка обновления источника: HTTP $status; $body" }
     $json = $body | ConvertFrom-Json
-    Write-Log ("Источник {0}: {1}, {2} с; модулей {3}, процедур {4}" -f $Item.Source, $json.status,
-               $json.duration_sec, $json.index.total_modules, $json.index.total_procedures)
+    if ($json.status -eq 'applied') {
+        $script:NeedReindex = $true
+        Write-Log ("Источник {0}: разница принята за {1} с, индексация — после всех источников" -f $Item.Source, $json.duration_sec)
+    } else {
+        # Ариадна без reindex=0 (старая версия) индексирует сразу.
+        Write-Log ("Источник {0}: {1}, {2} с; модулей {3}, процедур {4}" -f $Item.Source, $json.status,
+                   $json.duration_sec, $json.index.total_modules, $json.index.total_procedures)
+    }
     Remove-Item $zip -ErrorAction SilentlyContinue
     return $true
+}
+
+function Get-ProjectStatus {
+    # Состояние проекта или $null (нет ответа, старая Ариадна без маршрута).
+    $out = Join-Path $LogDir 'project_status.json'
+    $curlArgs = @('-sS', '-o', $out, '-w', '%{http_code}', '--max-time', '60')
+    if ($Token) { $curlArgs += @('-H', "Authorization: Bearer $Token") }
+    $code = & curl.exe @curlArgs "$AriadnaUrl/api/projects/$([uri]::EscapeDataString($Project))/status"
+    if ($code -ne '200') { return $null }
+    try { return (Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+}
+
+function Invoke-ProjectReindex {
+    # Одна переиндексация проекта после всех источников — если разница принята без
+    # индексации сейчас или в прерванном прошлом запуске (pending_reindex), либо
+    # прошлая индексация закончилась ошибкой.
+    $state = Get-ProjectStatus
+    if ($null -eq $state) { return }
+    if (-not ($script:NeedReindex -or $state.pending_reindex -eq $true -or $state.status -eq 'error')) { return }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $limit = $TimeoutMinutes * 60000
+    $url = "$AriadnaUrl/api/projects/$([uri]::EscapeDataString($Project))/reindex"
+    $resp = Join-Path $LogDir 'reindex_response.json'
+    $curlArgs = @('-sS', '-o', $resp, '-w', '%{http_code}', '-X', 'POST', '--max-time', '120',
+              '-H', 'Accept: application/json')
+    if ($Token) { $curlArgs += @('-H', "Authorization: Bearer $Token") }
+    Write-Log 'Переиндексация проекта'
+    while ($true) {
+        $code = & curl.exe @curlArgs $url
+        $answer = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
+        $started = $code -eq '200' -and $answer -notmatch 'already_running'
+        if ($started) { break }
+        if (($code -ne '200' -and $code -ne '409') -or $sw.ElapsedMilliseconds -ge $limit) {
+            Fail 2 "Не удалось запустить переиндексацию проекта: HTTP $code; $answer"
+        }
+        # Идёт другая индексация (Web UI, ночная задача) — дождаться и запустить свою:
+        # уже идущая могла начаться до того, как приняты наши разницы.
+        Start-Sleep -Seconds 10
+    }
+    $minute = 0
+    while ($true) {
+        Start-Sleep -Seconds 5
+        $state = Get-ProjectStatus
+        if ($state -and $state.status -ne 'indexing') { break }
+        if ($sw.ElapsedMilliseconds -ge $limit) { Fail 2 "Переиндексация не закончилась за $TimeoutMinutes мин" }
+        $now = [int]($sw.ElapsedMilliseconds / 60000)
+        if ($now -gt $minute) { $minute = $now; Write-Host "  … идёт переиндексация $minute мин" }
+    }
+    if ($state.status -ne 'ready') { Fail 2 "Переиндексация проекта завершилась ошибкой: $($state.error)" }
+    Write-Log ("Проект переиндексирован за {0:N0} с" -f ($sw.ElapsedMilliseconds / 1000))
 }
 
 function Get-ExtensionLabel([string]$Dir) {
@@ -452,6 +516,7 @@ function Send-PlatformHelp {
     }
 }
 
+$script:NeedReindex = $false
 $n = 0
 foreach ($item in $Items) {
     $n++
@@ -491,6 +556,7 @@ foreach ($item in $Items) {
         Remove-Item $zip -ErrorAction SilentlyContinue
     }
 }
+Invoke-ProjectReindex
 Send-PlatformHelp
 Write-Log 'Готово: индекс Ариадны обновлён'
 exit 0

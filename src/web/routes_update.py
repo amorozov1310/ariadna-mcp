@@ -168,7 +168,7 @@ async def refresh_source_delta(request: Request, project_id: str, source_id: str
     try:
         # Starlette применяет max_part_size к обычным текстовым multipart-
         # частям; файловый ZIP продолжает ограничиваться max_body и ниже.
-        form = await request.form(max_files=1, max_fields=5, max_part_size=_MAX_MANIFEST_TEXT)
+        form = await request.form(max_files=1, max_fields=6, max_part_size=_MAX_MANIFEST_TEXT)
     except Exception as e:
         detail = getattr(e, 'detail', '')
         if 'maximum size' in (str(e) + str(detail)).lower() or 'max_part_size' in str(e).lower():
@@ -215,6 +215,13 @@ async def refresh_source_delta(request: Request, project_id: str, source_id: str
         raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
     except (DeltaError, ValueError, KeyError, json.JSONDecodeError) as e:
         raise HTTPException(400, f'Разница не применена: {e}') from e
+    if str(form.get('reindex', '1')) in ('0', 'false', 'no'):
+        # Только применить: робот передаёт все источники и в конце запускает одну
+        # переиндексацию проекта (POST /api/projects/<id>/reindex) — вместо
+        # переиндексации после каждого источника.
+        await run_in_threadpool(pm.mark_pending_reindex, project_id)
+        return JSONResponse({'project_id': project_id, 'source_id': source_id, 'status': 'applied',
+                             'duration_sec': round(time.monotonic() - started, 1)})
     return await _reindex_source(pm, project_id, source_id, str(form.get('wait', '1')),
                                  timeout, started, deadline)
 

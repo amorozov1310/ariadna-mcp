@@ -297,6 +297,8 @@ async def project_status(project_id: str):
         "progress_total": progress.get('progress_total', 0),
         "progress_phase": progress.get('progress_phase', ''),
         "error": pm.index_error(project_id) if project.status == 'error' else '',
+        # Есть разница, принятая без индексации (delta с reindex=0): нужна переиндексация проекта.
+        "pending_reindex": pm.pending_reindex(project_id),
     })
 
 

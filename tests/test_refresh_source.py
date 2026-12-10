@@ -678,7 +678,10 @@ class _LostResponseServer:
                     self.send_error(404)
 
             def do_POST(self):
-                body = self.rfile.read(int(self.headers['Content-Length']))
+                body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                if self.path.endswith('/reindex'):
+                    self._json({'status': 'started'})    # общая переиндексация после всех источников
+                    return
                 state['posts'] += 1
                 # Целевая версия — из поля target_manifest многочастной формы.
                 marker = b'name="target_manifest"'
@@ -859,3 +862,160 @@ def test_bash_robot_sends_platform_help_once(tmp_path):
         _assert_help_sent_once(server, runs)
     finally:
         server.close()
+
+
+def test_delta_without_reindex_then_one_project_reindex(web):
+    """reindex=0: разница только применяется, /status показывает pending_reindex;
+    полная переиндексация проекта (POST /reindex) учитывает её и снимает признак."""
+    pm, client, _ = web
+    manifest = client.get('/api/projects/p1/sources/main/manifest').json()
+    path = pm.get_source_xml_path('p1', 'main') / Path(*MODULE.split('/'))
+    payload = path.read_bytes() + '\nПроцедура ПослеОбщейИндексации() Экспорт\nКонецПроцедуры\n'.encode()
+    target_files = dict(manifest['files'])
+    target_files[MODULE] = {'sha256': hashlib.sha256(payload).hexdigest(), 'size': len(payload)}
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(MODULE, payload)
+    response = client.post('/api/projects/p1/sources/main/delta', data={
+        'base_version': manifest['version'], 'reindex': '0', 'wait': '1', 'timeout': '30',
+        'target_manifest': json.dumps({'version': _manifest_version(target_files), 'files': target_files},
+                                      ensure_ascii=False)},
+        files={'delta_archive': ('delta.zip', archive.getvalue(), 'application/zip')})
+    assert response.status_code == 200 and response.json()['status'] == 'applied', response.text
+    assert 'ПослеОбщейИндексации' not in _procs(pm)
+    assert client.get('/api/projects/p1/status').json()['pending_reindex'] is True
+    # Переиндексация одного источника признак не снимает: принятые разницы могли быть и в других.
+    pm.reindex('p1', source_id='main')
+    assert client.get('/api/projects/p1/status').json()['pending_reindex'] is True
+    started = client.post('/api/projects/p1/reindex', headers={'Accept': 'application/json'})
+    assert started.status_code == 200 and started.json()['status'] == 'started'
+    import time
+    for _ in range(300):
+        state = client.get('/api/projects/p1/status').json()
+        if state['status'] != 'indexing':
+            break
+        time.sleep(0.1)
+    assert state['status'] == 'ready' and state['pending_reindex'] is False
+    assert 'ПослеОбщейИндексации' in _procs(pm)
+
+
+class _BatchServer:
+    """Ариадна для робота: main уже совпадает с выгрузкой, расширение новое.
+    Разница принимается без индексации (reindex=0), в конце — одна переиндексация проекта."""
+
+    def __init__(self, manifests):
+        import http.server
+        import threading
+        import urllib.parse
+        state = self.state = {'calls': [], 'status': 'ready', 'pending': False}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def _json(self, data, status=200):
+                body = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = urllib.parse.unquote(self.path)
+                if path.endswith('/manifest'):
+                    source = path.split('/sources/')[1].split('/')[0]
+                    self._json(manifests.get(source) or {'version': 'v0', 'templates': 'dcs', 'files': {}})
+                elif path.endswith('/status'):
+                    current = state['status']
+                    if current == 'indexing':                     # следующий опрос — уже готово
+                        state['status'], state['pending'] = 'ready', False
+                    self._json({'status': current, 'pending_reindex': state['pending'], 'error': ''})
+                else:
+                    self._json({'detail': 'нет'}, 404)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                path = urllib.parse.unquote(self.path)
+                state['calls'].append((path, b'name="reindex"' in body and b'\r\n\r\n0\r\n' in body))
+                if path.endswith('/extension'):
+                    self._json({'created': False})
+                elif path.endswith('/delta'):
+                    state['pending'] = True
+                    self._json({'status': 'applied', 'duration_sec': 0.1})
+                elif path.endswith('/reindex'):
+                    state['status'] = 'indexing'
+                    self._json({'status': 'started'})
+                else:
+                    self._json({'detail': 'нет'}, 404)
+
+        self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self.httpd.server_address[1]}'
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+
+
+def _batch_dump(tmp_path, python):
+    """Выгрузка: main и одно расширение; манифест main — как у Ариадны после прошлой передачи."""
+    dump = _robot_dump(tmp_path)
+    (dump / 'config' / 'CommonModules' / 'Общий' / 'Ext' / 'Big.bsl').unlink()
+    ext = dump / 'ext-all' / 'Доработки'
+    (ext / 'CommonModules' / 'Свой' / 'Ext').mkdir(parents=True)
+    (ext / 'Configuration.xml').write_text('<x/>', encoding='utf-8')
+    (ext / 'CommonModules' / 'Свой' / 'Ext' / 'Module.bsl').write_text('Процедура Б() КонецПроцедуры', encoding='utf-8')
+    empty = tmp_path / 'empty.json'
+    empty.write_text(json.dumps({'version': 'v0', 'templates': 'dcs', 'files': {}}), encoding='utf-8')
+    target = tmp_path / 'main_target.json'
+    subprocess.run([python, str(Path(__file__).parent.parent / 'scripts' / 'build_delta.py'), str(dump / 'config'),
+                    str(empty), str(tmp_path / 'x.zip'), str(target)], check=True, capture_output=True)
+    main = json.loads(target.read_text(encoding='utf-8'))
+    return dump, {'main': {'version': main['version'], 'templates': 'dcs', 'files': main['files']}}
+
+
+def _check_batch(server, log):
+    calls = server.state['calls']
+    paths = [p for p, _ in calls]
+    assert paths == ['/api/projects/p/sources/Доработки/extension', '/api/projects/p/sources/Доработки/delta',
+                     '/api/projects/p/reindex'], log
+    assert calls[1][1] is True, 'разница отправлена без reindex=0'
+    assert 'main: без изменений' in log and 'индексация — после всех источников' in log
+    assert 'Проект переиндексирован' in log
+
+
+def test_powershell_robot_skips_unchanged_and_reindexes_once(tmp_path):
+    if os.name != 'nt' or shutil.which('powershell.exe') is None or shutil.which('curl.exe') is None \
+            or shutil.which('python.exe') is None:
+        pytest.skip('нужны Windows PowerShell, curl.exe и python.exe')
+    dump, manifests = _batch_dump(tmp_path, shutil.which('python.exe'))
+    server = _BatchServer(manifests)
+    try:
+        script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.ps1'
+        proc = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script),
+                               '-SkipDump', '-SkipPlatformHelp', '-DumpDir', str(dump), '-AriadnaUrl', server.url,
+                               '-Project', 'p', '-TimeoutMinutes', '2'], capture_output=True, timeout=300)
+    finally:
+        server.close()
+    log = ''.join(f.read_text(encoding='utf-8-sig') for f in (dump / 'logs').glob('update_*.log'))
+    assert proc.returncode == 0, log + proc.stderr.decode('utf-8', 'replace')
+    _check_batch(server, log)
+
+
+def test_bash_robot_skips_unchanged_and_reindexes_once(tmp_path):
+    if os.name == 'nt' or shutil.which('bash') is None or shutil.which('python3') is None \
+            or shutil.which('curl') is None:
+        pytest.skip('нужны bash, curl и python3 (POSIX)')
+    dump, manifests = _batch_dump(tmp_path, shutil.which('python3'))
+    server = _BatchServer(manifests)
+    try:
+        script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.sh'
+        proc = subprocess.run(['bash', str(script), '--skip-dump', '--skip-platform-help', '--dump-dir', str(dump),
+                               '--ariadna-url', server.url, '--project', 'p', '--timeout-minutes', '2'],
+                              capture_output=True, text=True, timeout=300)
+    finally:
+        server.close()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    _check_batch(server, proc.stdout)
