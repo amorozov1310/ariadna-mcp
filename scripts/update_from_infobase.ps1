@@ -23,8 +23,15 @@
        платформы: один раз на версию, POST /api/projects/<проект>/platform-help.
        Сбой не влияет на код возврата; -SkipPlatformHelp — не отправлять.
 
-    Проект и его источники (основная конфигурация, расширения) заранее
-    создаёт администратор Ариадны. Подробно — docs/update.md.
+    Расширения: без -Extensions робот выгружает все расширения базы
+    (/DumpConfigToFiles -AllExtensions), кроме -ExcludeExtensions (по умолчанию
+    TeseyShell — расширение помощника), и сам создаёт для каждого источник-
+    расширение в проекте (POST …/sources/<имя>/extension). Расширение, удалённое
+    из базы, больше не обновляется; его источник удаляет администратор.
+    -NoExtensions — только основная конфигурация.
+
+    Проект и источник основной конфигурации заранее создаёт администратор
+    Ариадны. Подробно — docs/update.md.
 
     Коды возврата: 0 — всё обновлено; 1 — ошибка выгрузки; 2 — ошибка
     передачи или индексации; 3 — ошибка параметров.
@@ -64,6 +71,10 @@ param(
     # powershell -File (Планировщик заданий), где массивы не разбираются.
     [string[]]$Extensions = @(),
     [string[]]$ExtensionSources = @(),
+    # Без -Extensions выгружаются все расширения базы; эти — пропускаются.
+    [string[]]$ExcludeExtensions = @('TeseyShell'),
+    # Не выгружать расширения вовсе (только основная конфигурация)
+    [switch]$NoExtensions,
 
     # Каталог выгрузки — сохраняется между запусками (для выгрузки только изменений)
     [Parameter(Mandatory = $true)][string]$DumpDir,
@@ -129,8 +140,13 @@ foreach ($pair in ($ExtensionSources | ForEach-Object { $_ -split ',' } | Where-
 $Items = @([pscustomobject]@{ Name = ''; Dir = (Join-Path $DumpDir 'config'); Source = $Source })
 foreach ($ext in $Extensions) {
     $sid = if ($extMap.ContainsKey($ext)) { $extMap[$ext] } else { $ext }
-    $Items += [pscustomobject]@{ Name = $ext; Dir = (Join-Path $DumpDir "ext\$ext"); Source = $sid }
+    $Items += [pscustomobject]@{ Name = $ext; Dir = (Join-Path $DumpDir "ext\$ext"); Source = $sid; Auto = $false }
 }
+$ExcludeExtensions = @($ExcludeExtensions | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+# Все расширения базы — в отдельный каталог: он выгружается заново каждый раз,
+# чтобы удалённое из базы расширение не передавалось дальше.
+$AutoExtensions = (-not $NoExtensions) -and $Extensions.Count -eq 0
+$AllExtDir = Join-Path $DumpDir 'ext-all'
 
 # ---------------------------------------------------------------- выгрузка
 function Invoke-Dump($Item) {
@@ -160,9 +176,45 @@ function Invoke-Dump($Item) {
     }
 }
 
+function Invoke-DumpAllExtensions {
+    # Сбой здесь не останавливает обновление основной конфигурации: только предупреждение.
+    if (Test-Path $AllExtDir) { Remove-Item -LiteralPath $AllExtDir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $AllExtDir | Out-Null
+    $out = Join-Path $LogDir 'designer_ext.log'
+    $result = Join-Path $LogDir 'designer_ext_result.txt'
+    Remove-Item $result -ErrorAction SilentlyContinue
+    $argv = @('DESIGNER')
+    if ($InfoBaseFile) { $argv += @('/F', "`"$InfoBaseFile`"") } else { $argv += @('/S', "`"$InfoBaseServer`"") }
+    if ($User) { $argv += @('/N', "`"$User`"") }
+    if ($Password) { $argv += @('/P', "`"$Password`"") }
+    $argv += @('/DisableStartupDialogs', '/DisableStartupMessages',
+               '/DumpConfigToFiles', "`"$AllExtDir`"", '-AllExtensions')
+    if ($ServerDump) { $argv += '-Server' }
+    $argv += @('/Out', "`"$out`"", '/DumpResult', "`"$result`"")
+    Write-Log 'Выгрузка: все расширения базы'
+    $p = Start-Process -FilePath $Platform -ArgumentList $argv -Wait -PassThru -WindowStyle Hidden
+    $code = if (Test-Path $result) { (Get-Content $result -Raw).Trim() } else { '' }
+    if ($p.ExitCode -ne 0 -or $code -ne '0') {
+        if (Test-Path $out) { Get-Content $out -Encoding UTF8 -Tail 10 | ForEach-Object { Write-Log "  1С: $_" } }
+        Write-Log ("ПРЕДУПРЕЖДЕНИЕ: расширения не выгружены (код {0}, результат «{1}»); обновляется только основная конфигурация" -f $p.ExitCode, $code)
+        Remove-Item -LiteralPath $AllExtDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if (-not $SkipDump) {
     Write-Log "Платформа: $Platform"
     foreach ($item in $Items) { Invoke-Dump $item }
+    if ($AutoExtensions) { Invoke-DumpAllExtensions }
+}
+if ($AutoExtensions -and (Test-Path $AllExtDir)) {
+    foreach ($dir in (Get-ChildItem -LiteralPath $AllExtDir -Directory | Sort-Object Name)) {
+        if (-not (Test-Path (Join-Path $dir.FullName 'Configuration.xml'))) { continue }
+        if ($ExcludeExtensions -contains $dir.Name) { Write-Log "Расширение «$($dir.Name)» пропущено"; continue }
+        $sid = if ($extMap.ContainsKey($dir.Name)) { $extMap[$dir.Name] } else { $dir.Name }
+        $Items += [pscustomobject]@{ Name = $dir.Name; Dir = $dir.FullName; Source = $sid; Auto = $true }
+    }
+    $found = @($Items | Where-Object { $_.Auto } | ForEach-Object { $_.Name })
+    Write-Log ("Расширения базы: {0}" -f $(if ($found) { $found -join ', ' } else { 'нет' }))
 }
 
 # ---------------------------------------------------------------- передача и индексация
@@ -344,6 +396,33 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
     return $true
 }
 
+function Get-ExtensionLabel([string]$Dir) {
+    # Синоним расширения (как его видят пользователи) или пусто.
+    $text = Get-Content -LiteralPath (Join-Path $Dir 'Configuration.xml') -Raw -Encoding UTF8
+    $props = ($text -split '<ChildObjects>', 2)[0]
+    if ($props -match '<Synonym>\s*<v8:item>\s*<v8:lang>ru</v8:lang>\s*<v8:content>([^<]*)</v8:content>') {
+        return [System.Net.WebUtility]::HtmlDecode($Matches[1]).Trim()
+    }
+    return ''
+}
+
+function Confirm-ExtensionSource($Item) {
+    # Источник-расширение в проекте: создаётся, если его нет. $false — передавать нельзя.
+    $url = "$AriadnaUrl/api/projects/$([uri]::EscapeDataString($Project))/sources/$([uri]::EscapeDataString($Item.Source))/extension"
+    $resp = Join-Path $LogDir 'extension_response.json'
+    $labelFile = Join-Path $LogDir 'extension_label.txt'
+    # Подпись — из файла в UTF-8: аргументы curl.exe в Windows PowerShell 5.1 идут в ANSI.
+    [System.IO.File]::WriteAllText($labelFile, (Get-ExtensionLabel $Item.Dir), (New-Object System.Text.UTF8Encoding $false))
+    $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
+    $code = & curl.exe -sS -o $resp -w '%{http_code}' -X POST --max-time 120 @auth -F "label=<$labelFile" $url
+    if ($code -eq '201') { Write-Log "Источник-расширение «$($Item.Source)» создан в проекте" }
+    if ($code -eq '200' -or $code -eq '201') { return $true }
+    $body = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
+    Write-Log "ПРЕДУПРЕЖДЕНИЕ: источник для расширения «$($Item.Name)» недоступен (HTTP $code): $body"
+    # Явно перечисленные расширения (-Extensions) передаются как раньше: источник мог создать администратор.
+    return (-not $Item.Auto)
+}
+
 function Send-PlatformHelp {
     # Своя копия справки клиента: книги платформы, которой выгружается база.
     # Отправляется один раз на версию; сбой не мешает обновлению индекса.
@@ -376,6 +455,7 @@ function Send-PlatformHelp {
 $n = 0
 foreach ($item in $Items) {
     $n++
+    if ($item.Name -and -not (Confirm-ExtensionSource $item)) { continue }
     if (-not (Test-Path (Join-Path $item.Dir 'Configuration.xml'))) {
         Fail 2 "В $($item.Dir) нет выгрузки (Configuration.xml)"
     }
