@@ -6,8 +6,12 @@
     <title>{% block title %}Ариадна{% endblock %}</title>
     {# Версия обязательна и здесь: иконку вкладки браузеры кэшируют
        упорнее всего остального и без смены URL держат старую неделями. #}
+    {% if brand == 'niti' %}
+    <link rel="icon" href="/static/favicon-niti.svg?v={{ asset_v }}" type="image/svg+xml">
+    {% else %}
     <link rel="icon" href="/static/favicon.ico?v={{ asset_v }}" sizes="any">
     <link rel="icon" href="/static/favicon.svg?v={{ asset_v }}" type="image/svg+xml">
+    {% endif %}
     <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v={{ asset_v }}">
     {#
       Страховка на случай, когда style.css не применился (кэш, офлайн,
@@ -32,7 +36,10 @@
             var saved = localStorage.getItem('theme');
             if (saved === 'dark' || saved === 'light') {
                 document.documentElement.setAttribute('data-theme', saved);
-            }
+            }{% if brand == 'niti' %} else if (saved !== 'system') {
+                // niti: как в кабинете — тёмная, пока не выбрана другая.
+                document.documentElement.setAttribute('data-theme', 'dark');
+            }{% endif %}
         } catch (e) { /* приватный режим, запрет на хранилище — не беда */ }
     </script>
 </head>
@@ -151,6 +158,14 @@
           Цвет марки к тому же фиксированный — это бренд, он не должен
           меняться вместе с токеном темы.
         #}
+        {% if brand == 'niti' %}
+        <svg class="brand-mark" width="32" height="32" viewBox="0 0 64 64" fill="none" stroke-linecap="round" aria-hidden="true">
+            <rect x="6" y="38" width="20" height="20" rx="3" stroke="currentColor" stroke-width="5"/>
+            <circle cx="48" cy="16" r="10" stroke="#F2B33D" stroke-width="5"/>
+            <path d="M26 40Q30 18 38 18" stroke="currentColor" stroke-width="5" stroke-dasharray="0.5 8"/>
+        </svg>
+        <span class="brand-text brand-niti"><small>niti</small>Ариадна</span>
+        {% else %}
         <svg class="brand-mark" width="26" height="26" viewBox="0 0 64 64" aria-hidden="true">
             <rect width="64" height="64" rx="15" fill="#0D7C76"/>
             <path d="M14 50 H47 Q49 50 49 48 V19 Q49 16 46 16 H20 Q16 16 16 20 V29 Q16 32 19 32 H34"
@@ -158,6 +173,7 @@
             <circle cx="35" cy="32" r="5.5" fill="#FFD02C"/>
         </svg>
         <span class="brand-text">Ариадна</span>
+        {% endif %}
     </a>
 
     {% if project is defined and project %}
@@ -270,7 +286,7 @@ function setTheme(mode) {
     else root.removeAttribute('data-theme');
     try {
         if (mode === 'light' || mode === 'dark') localStorage.setItem('theme', mode);
-        else localStorage.removeItem('theme');
+        else {% if brand == 'niti' %}localStorage.setItem('theme', 'system'){% else %}localStorage.removeItem('theme'){% endif %};
     } catch (e) { /* хранилище недоступно */ }
     markTheme();
 }
