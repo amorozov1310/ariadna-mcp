@@ -58,6 +58,7 @@ usage() {
   --timeout-minutes N      сколько ждать индексацию (по умолчанию 120)
   --skip-dump              не выгружать — передать то, что уже в --dump-dir
   --skip-platform-help     не отправлять справку платформы (shcntx_ru.hbk)
+  --plain                  простой построчный вывод и в терминале (без терминала — всегда так)
 Токен Ариадны — переменная ARIADNA_TOKEN (роль user достаточно).
 EOF
 }
@@ -65,7 +66,7 @@ EOF
 ARIADNA_URL='' PROJECT='' SOURCE='main' IB_FILE='' IB_SERVER='' USER_1C=''
 EXTENSIONS='' EXT_SOURCES='' DUMP_DIR='' TARGET_ROOT='' SERVER_DUMP=0
 PLATFORM='' TIMEOUT_MIN=120 SKIP_DUMP=0 FULL_TRANSFER=0 SKIP_HELP=0
-EXCLUDE_EXT='TeseyShell' NO_EXT=0
+EXCLUDE_EXT='TeseyShell' NO_EXT=0 PLAIN=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --ariadna-url) ARIADNA_URL="$2"; shift 2 ;;
@@ -86,6 +87,7 @@ while [ $# -gt 0 ]; do
         --skip-dump) SKIP_DUMP=1; shift ;;
         --skip-platform-help) SKIP_HELP=1; shift ;;
         --full) FULL_TRANSFER=1; shift ;;
+        --plain) PLAIN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Неизвестный параметр: $1 (--help — справка)" >&2; exit 3 ;;
     esac
@@ -99,8 +101,224 @@ LOG_DIR="$DUMP_DIR/logs"
 mkdir -p "$LOG_DIR" || exit 3
 RUN_LOG="$LOG_DIR/update_$(date +%Y%m%d_%H%M%S).log"
 
-log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$RUN_LOG"; }
-fail() { log "ОШИБКА: $2"; exit "$1"; }
+c_acc='' c_green='' c_red='' c_yellow='' c_dim='' c_white='' c_blink='' c_bold='' c_off=''
+log() {
+    # Журнал — всегда; на экран — только в простом режиме (в режиме помощника экран рисуют шаги).
+    if [ "${UI:-0}" = 1 ]; then printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$RUN_LOG"
+    else printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$RUN_LOG"; fi
+}
+fail() {
+    # В журнал — техническая причина и одна понятная фраза «[ошибка] что случилось. Что делать.»;
+    # на экран помощника — только понятная фраза и путь к журналу.
+    log "ОШИБКА: $2"
+    local what hint="${3:-}" step
+    case "$1" in
+        1) what='Не удалось выгрузить конфигурацию из базы 1С.'
+           [ -n "$hint" ] || hint='Проверьте пользователя и пароль 1С, право на Конфигуратор и что база доступна.' ;;
+        2) what='Не удалось передать изменения в Ариадну.'
+           [ -n "$hint" ] || hint='Ночью робот повторит попытку сам; если ошибка повторяется — напишите в поддержку и приложите журнал.' ;;
+        *) what="${2^}"
+           [ -n "$hint" ] || hint='Проверьте параметры запуска робота.' ;;
+    esac
+    log "[ошибка] $what $hint"
+    if [ "$UI" = 1 ]; then
+        step="$UI_TEXT"
+        ui_stop
+        [ -n "$step" ] && printf '  %s%s %s%s\n' "$c_red" "$UI_BAD" "$(ui_fit "$step" $((UI_WIDTH - 6)))" "$c_off" >&3
+        printf '\n' >&3
+        ui_box "$c_red" '' "$what" "$hint"
+        printf '  %sЖурнал: %s%s\n\n' "$c_dim" "$RUN_LOG" "$c_off" >&3
+    fi
+    exit "$1"
+}
+
+# ---------------------------------------------------------------- экран
+# Два режима вывода. Терминал, в котором сидит человек, — «помощник»: логотип, шаги
+# с индикатором ожидания и итог в рамке; технические подробности (пути, ответы сервера,
+# вывод Конфигуратора, сообщения curl) — только в журнал. Иначе (cron, systemd,
+# перенаправленный вывод, --plain) — простые строки журнала, как раньше: без анимации.
+# Строки журнала «[шаг] …», «[готово] …», «[внимание] …», «[ошибка] …» — понятные
+# пользователю шаги: по ним рисует экран и установщик кабинета.
+
+niti_logo() {
+    # Логотип НИТИ: «niti» строчными; над первой i — квадрат (база 1С), над второй — кружок
+    # (ИИ), между ними стежок из точек; «_» — курсор. Меняется здесь и только здесь.
+    # Без UTF-8 — [] и o.
+    local mark='[] . . . o'
+    [ "${UI_RICH:-0}" = 1 ] && mark='□ · · · ○'
+    printf '%s\n' "  $mark" '  niti_'
+}
+
+UI=0
+if [ "$PLAIN" = 0 ] && [ -z "${NITI_PLAIN:-}" ] && [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then UI=1; fi
+UI_TEXT='' UI_PID='' UI_START=0 UI_WIDTH=78 UI_RICH=0
+if [ "$UI" = 1 ]; then
+    cols="$(tput cols 2>/dev/null || echo 80)"
+    [ "$((cols - 1))" -lt "$UI_WIDTH" ] && UI_WIDTH=$((cols - 1))
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+        *UTF-8*|*utf-8*|*UTF8*|*utf8*)
+            UI_FRAMES=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) UI_OK='✓' UI_BAD='✗' UI_DOT='•' UI_BOX=(╭ ╮ ╰ ╯ ─ │) UI_RICH=1 ;;
+        *)  UI_FRAMES=('|' '/' '-' '\') UI_OK='+' UI_BAD='x' UI_DOT='*' UI_BOX=('+' '+' '+' '+' '-' '|') ;;
+    esac
+    # Стиль «Графит»: акцент — янтарь (33), успех — зелёный, ошибка — красный.
+    c_acc=$'\033[33m' c_green=$'\033[32m' c_red=$'\033[31m' c_yellow=$'\033[93m' c_dim=$'\033[90m'
+    c_white=$'\033[97m' c_blink=$'\033[5m' c_bold=$'\033[1m' c_off=$'\033[0m'
+    # Терминал — дескриптор 3; обычный вывод и ошибки всех команд — в журнал.
+    exec 3>&1
+    exec >>"$RUN_LOG" 2>&1
+fi
+
+ui_fit() {  # ui_fit ТЕКСТ ШИРИНА — обрезать до ширины (в символах)
+    local text="$1" room="$2"
+    if [ "${#text}" -le "$room" ]; then printf '%s' "$text"; else printf '%s…' "${text:0:$((room - 1))}"; fi
+}
+
+ui_wrap() {  # ui_wrap ТЕКСТ ШИРИНА — перенос по словам, по строке на выходе
+    local text="$1" room="$2" line='' word
+    if [ "${#text}" -le "$room" ]; then printf '%s\n' "$text"; return; fi
+    for word in $text; do
+        while [ "${#word}" -gt "$room" ]; do
+            [ -n "$line" ] && { printf '%s\n' "$line"; line=''; }
+            printf '%s\n' "${word:0:$room}"; word="${word:$room}"
+        done
+        if [ -z "$line" ]; then line="$word"
+        elif [ $(( ${#line} + 1 + ${#word} )) -le "$room" ]; then line="$line $word"
+        else printf '%s\n' "$line"; line="$word"; fi
+    done
+    printf '%s\n' "$line"
+}
+
+ui_box() {  # ui_box ЦВЕТ_РАМКИ ЦВЕТ_ТЕКСТА СТРОКА… — рамка по ширине экрана
+    local border="$1" color="$2" inner=$((UI_WIDTH - 6)) rule='' line text i
+    shift 2
+    for ((i = 0; i < inner + 2; i++)); do rule="$rule${UI_BOX[4]}"; done
+    printf '  %s%s%s%s%s\n' "$border" "${UI_BOX[0]}" "$rule" "${UI_BOX[1]}" "$c_off" >&3
+    for line in "$@"; do
+        while IFS= read -r text; do
+            printf '  %s%s%s %s%s%s%*s %s%s%s\n' "$border" "${UI_BOX[5]}" "$c_off" "$color" "$text" "$c_off" \
+                $((inner - ${#text})) '' "$border" "${UI_BOX[5]}" "$c_off" >&3
+        done < <(ui_wrap "$line" "$inner")
+    done
+    printf '  %s%s%s%s%s\n' "$border" "${UI_BOX[2]}" "$rule" "${UI_BOX[3]}" "$c_off" >&3
+}
+
+ui_header() {
+    [ "$UI" = 1 ] || return 0
+    # Рамка — графит, знаки логотипа и курсор — янтарь, точки стежка — тусклые, слово — белое;
+    # курсор «_» мигает (если терминал умеет).
+    local -a lines=()
+    local inner=$((UI_WIDTH - 6)) rule='' line out ch i
+    mapfile -t lines < <(niti_logo)
+    for ((i = 0; i < inner + 2; i++)); do rule="$rule${UI_BOX[4]}"; done
+    printf '\n  %s%s%s%s%s\n' "$c_dim" "${UI_BOX[0]}" "$rule" "${UI_BOX[1]}" "$c_off" >&3
+    for line in "${lines[@]}" '' "    $1"; do
+        line="$(ui_fit "$line" "$inner")" out=''
+        if [[ "$line" == *niti* ]]; then
+            for ((i = 0; i < ${#line}; i++)); do
+                ch="${line:i:1}"
+                case "$ch" in
+                    _) out="$out$c_acc$c_blink$ch$c_off" ;;
+                    ' ') out="$out " ;;
+                    *) out="$out$c_white$c_bold$ch$c_off" ;;
+                esac
+            done
+        elif [ "$line" = "${lines[0]}" ]; then
+            for ((i = 0; i < ${#line}; i++)); do
+                ch="${line:i:1}"
+                case "$ch" in
+                    '·'|.) out="$out$c_dim$ch$c_off" ;;
+                    ' ') out="$out " ;;
+                    *) out="$out$c_acc$c_bold$ch$c_off" ;;
+                esac
+            done
+        else
+            out="$c_white$line$c_off"
+        fi
+        printf '  %s%s%s %s%*s %s%s%s\n' "$c_dim" "${UI_BOX[5]}" "$c_off" "$out" $((inner - ${#line})) '' \
+            "$c_dim" "${UI_BOX[5]}" "$c_off" >&3
+    done
+    printf '  %s%s%s%s%s\n\n' "$c_dim" "${UI_BOX[2]}" "$rule" "${UI_BOX[3]}" "$c_off" >&3
+}
+
+ui_spin() {
+    local i=0 el clock
+    while :; do
+        el=$((SECONDS - UI_START)) clock=''
+        [ "$el" -ge 3 ] && clock="$(printf ' %d:%02d' $((el / 60)) $((el % 60)))"
+        printf '\r  %s%s%s %s%s%s%s  ' "$c_acc" "${UI_FRAMES[$((i % ${#UI_FRAMES[@]}))]}" "$c_off" \
+            "$(ui_fit "$UI_TEXT" $((UI_WIDTH - 10 - ${#clock})))" "$c_dim" "$clock" "$c_off" >&3
+        i=$((i + 1))
+        sleep 0.12
+    done
+}
+
+ui_stop() {
+    [ -n "$UI_PID" ] || return 0
+    kill "$UI_PID" 2>/dev/null; wait "$UI_PID" 2>/dev/null
+    UI_PID=''
+    printf '\r\033[K' >&3
+    tput cnorm >&3 2>/dev/null
+}
+
+ui_line() {  # ui_line ЗНАК ЦВЕТ_ЗНАКА ЦВЕТ_ТЕКСТА ТЕКСТ — строка результата (длинная — с переносом)
+    local running="$UI_PID" first=1 part
+    ui_stop
+    while IFS= read -r part; do
+        if [ "$first" = 1 ]; then printf '  %s%s%s %s%s%s\n' "$2" "$1" "$c_off" "$3" "$part" "$c_off" >&3
+        else printf '    %s%s%s\n' "$3" "$part" "$c_off" >&3; fi
+        first=0
+    done < <(ui_wrap "$4" $((UI_WIDTH - 6)))
+    [ -n "$running" ] && [ -n "$UI_TEXT" ] && ui_spin_start
+    return 0
+}
+
+ui_spin_start() {
+    tput civis >&3 2>/dev/null
+    ui_spin &
+    UI_PID=$!
+}
+
+ui_step() {  # новый шаг: в журнал — «[шаг]», на экран — индикатор ожидания с секундомером
+    log "[шаг] $1"
+    [ "$UI" = 1 ] || return 0
+    ui_stop
+    UI_TEXT="$1" UI_START=$SECONDS
+    ui_spin_start
+}
+
+ui_retext() {  # другой текст текущего шага (секундомер идёт дальше)
+    [ "$UI" = 1 ] && [ -n "$UI_PID" ] || return 0
+    ui_stop; UI_TEXT="$1"; ui_spin_start
+}
+
+ui_done() {  # шаг закончен: «✓ текст»
+    log "[готово] $1"
+    [ "$UI" = 1 ] || return 0
+    ui_stop; UI_TEXT=''
+    ui_line "$UI_OK" "$c_green" '' "$1"
+}
+
+ui_done_warn() {  # шаг закончен с предупреждением: «! текст»
+    log "[внимание] $1"
+    [ "$UI" = 1 ] || return 0
+    ui_stop; UI_TEXT=''
+    ui_line '!' "$c_yellow" "$c_yellow" "$1"
+}
+
+ui_warn() {  # предупреждение посреди шага: шаг продолжается
+    log "[внимание] $1"
+    [ "$UI" = 1 ] && ui_line '!' "$c_yellow" "$c_yellow" "$1"
+    return 0
+}
+
+ui_note() {
+    log "[сведения] $1"
+    [ "$UI" = 1 ] && ui_line "$UI_DOT" "$c_dim" "$c_dim" "$1"
+    return 0
+}
+
+[ "$UI" = 1 ] && trap 'ui_stop' EXIT
+ui_header 'Ариадна · обновление индекса конфигурации 1С'
 
 for tool in curl tar; do
     command -v "$tool" >/dev/null || fail 3 "нужна утилита $tool"
@@ -196,6 +414,11 @@ dump() {
     [ "$SERVER_DUMP" = 1 ] && args+=(-Server)
     args+=(/Out "$out" /DumpResult "$result")
     log "Выгрузка: $what ($mode)"
+    local title='Выгрузка конфигурации из базы 1С'
+    [ -n "$name" ] && title="Выгрузка расширения «$name» из базы 1С"
+    [ "$name" = '*' ] && title='Выгрузка расширений из базы 1С'
+    [ "$mode" = 'полная' ] && [ "$name" != '*' ] && title="$title (первая — полная, это дольше)"
+    ui_step "$title"
     local runner=()
     # Конфигуратору нужен экран даже в пакетном режиме: на сервере без X — xvfb-run.
     if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
@@ -211,10 +434,16 @@ dump() {
             # Сбой выгрузки расширений не останавливает обновление основной конфигурации.
             log "ПРЕДУПРЕЖДЕНИЕ: расширения не выгружены (код $code, результат «$res»); обновляется только основная конфигурация"
             rm -rf "$dir"
+            ui_done_warn 'Расширения не выгрузились — обновляется только основная конфигурация'
             return 0
         fi
         fail 1 "выгрузка не удалась: $what, код $code, результат «$res». Журнал Конфигуратора: $out"
     fi
+    case "$name" in
+        '') ui_done 'Конфигурация выгружена' ;;
+        '*') ui_done 'Расширения выгружены' ;;
+        *) ui_done "Расширение «$name» выгружено" ;;
+    esac
 }
 
 if [ "$SKIP_DUMP" = 0 ]; then
@@ -232,6 +461,7 @@ if [ "$AUTO_EXT" = 1 ] && [ -d "$ALL_EXT_DIR" ]; then
         found="${found:+$found, }$ext"
     done
     log "Расширения базы: ${found:-нет}"
+    ui_note "Расширения базы: ${found:-нет}"
 fi
 
 # ---------------------------------------------------------------- передача и индексация
@@ -316,6 +546,7 @@ refresh() {
             if [ -n "$version" ] && [ "$version" != "$before" ]; then
                 if curl -sS --max-time 60 "${auth[@]}" "${base%/sources/*}/status" | grep -q '"status" *: *"ready"'; then
                     log "Источник «$sid»: выгрузка применена, индексация завершена (ответ на передачу был потерян)"
+                    ui_done "$(item_label): передано и проиндексировано"
                     return 0
                 fi
                 break
@@ -337,6 +568,7 @@ print('{}, {} с; модулей {}, процедур {}'.format(
 PY
 )" || summary="$(cat "$resp")"
     log "Источник «$sid»: $summary"
+    ui_done "$(item_label): передано и проиндексировано"
 }
 
 delta_refresh() {
@@ -374,10 +606,15 @@ delta_refresh() {
     if [ -n "$base_version" ] && [ "$base_version" = "$target_version" ]; then
         # Файлы в Ариадне те же, что в выгрузке: передавать и переиндексировать нечего.
         log "Источник $sid: без изменений"
+        ui_done "$(item_label): без изменений"
         rm -f "$archive"
         return 0
     fi
-    log "Источник $sid: передаётся разница — файлов $(printf '%s' "$built" | python3 -c 'import json,sys;print(json.loads(sys.stdin.read().splitlines()[-1])["changed"])' 2>/dev/null || echo '?'), $(( $(stat -c %s "$archive") / 1048576 )) МБ"
+    local changed
+    changed="$(printf '%s' "$built" | python3 -c 'import json,sys;print(json.loads(sys.stdin.read().splitlines()[-1])["changed"])' 2>/dev/null || echo '?')"
+    log "Источник $sid: передаётся разница — файлов $changed, $(( $(stat -c %s "$archive") / 1048576 )) МБ"
+    UI_DELTA="изменённых файлов $changed, $(format_size "$(stat -c %s "$archive")")"
+    ui_retext "$(item_label): передаются изменения ($UI_DELTA)"
     while [ "$SECONDS" -lt "$deadline" ]; do
         local remaining=$((deadline - SECONDS))
         # reindex=0: Ариадна только применяет разницу; проект переиндексируется один раз в конце.
@@ -402,6 +639,7 @@ delta_refresh() {
         if delta_applied "$base" "$target_version" "$deadline"; then
             NEED_REINDEX=1
             log "Источник $sid: разница применена (ответ на передачу был потерян)"
+            ui_done "$(item_label): изменения переданы ($UI_DELTA)"
             rm -f "$archive"
             return 0
         fi
@@ -412,9 +650,11 @@ delta_refresh() {
     if grep -q '"status": *"applied"' "$resp"; then
         NEED_REINDEX=1
         log "Источник $sid: разница принята за $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("duration_sec"))' "$resp") с, индексация — после всех источников"
+        ui_done "$(item_label): изменения переданы ($UI_DELTA)"
     else
         # Ариадна без reindex=0 (старая версия) индексирует сразу.
         log "Источник $sid: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print("{}, {} с; модулей {}, процедур {}".format(d.get("status"),d.get("duration_sec"),(d.get("index") or {}).get("total_modules"),(d.get("index") or {}).get("total_procedures")))' "$resp")"
+        ui_done "$(item_label): изменения переданы и проиндексированы"
     fi
     rm -f "$archive"
     return 0
@@ -442,6 +682,7 @@ project_reindex() {
     [ -n "${ARIADNA_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $ARIADNA_TOKEN")
     url="$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/reindex"
     log 'Переиндексация проекта'
+    ui_step 'Обновление индекса Ариадны'
     while :; do
         code=$(curl -sS -o "$resp" -w '%{http_code}' -X POST --max-time 120 -H 'Accept: application/json' \
             "${auth[@]}" "$url") || code=000
@@ -458,10 +699,24 @@ project_reindex() {
         status="$(project_state status)"
         [ -n "$status" ] && [ "$status" != indexing ] && break
         [ $((SECONDS - start)) -ge "$limit" ] && fail 2 "Переиндексация не закончилась за $TIMEOUT_MIN мин"
-        if [ $(((SECONDS - start) / 60)) -gt "$minute" ]; then minute=$(((SECONDS - start) / 60)); echo "  … идёт переиндексация $minute мин"; fi
+        if [ $(((SECONDS - start) / 60)) -gt "$minute" ]; then minute=$(((SECONDS - start) / 60)); [ "$UI" = 1 ] || echo "  … идёт переиндексация $minute мин"; fi
     done
     [ "$status" = ready ] || fail 2 "Переиндексация проекта завершилась ошибкой: $(project_state error)"
     log "Проект переиндексирован за $((SECONDS - start)) с"
+    ui_done "Индекс Ариадны обновлён за $(format_duration $((SECONDS - start)))"
+}
+
+format_size() {  # байты → «12 КБ» / «3,4 МБ»
+    if [ "$1" -lt 1048576 ]; then printf '%d КБ' $(( ($1 + 1023) / 1024 ))
+    else printf '%d,%d МБ' $(( $1 / 1048576 )) $(( ($1 % 1048576) * 10 / 1048576 )); fi
+}
+
+format_duration() {  # секунды → «42 с» / «3 мин 5 с»
+    if [ "$1" -lt 60 ]; then printf '%d с' "$1"; else printf '%d мин %d с' $(( $1 / 60 )) $(( $1 % 60 )); fi
+}
+
+item_label() {  # как текущий источник называется на экране
+    if [ -n "${name:-}" ]; then printf 'Расширение «%s»' "$name"; else printf 'Основная конфигурация'; fi
 }
 
 extension_label() {
@@ -487,6 +742,7 @@ confirm_extension_source() {
     [ "$code" = 201 ] && log "Источник-расширение «$sid» создан в проекте"
     { [ "$code" = 200 ] || [ "$code" = 201 ]; } && return 0
     log "ПРЕДУПРЕЖДЕНИЕ: источник для расширения «$name» недоступен (HTTP $code): $(cat "$resp" 2>/dev/null)"
+    [ "$auto" = 1 ] && ui_warn "Расширение «$name» пропущено: Ариадна не дала создать для него источник (подробности в журнале)"
     # Явно перечисленные расширения (--extensions) передаются как раньше: источник мог создать администратор.
     [ "$auto" = 1 ] && return 1
     return 0
@@ -498,6 +754,7 @@ for item in "${ITEMS[@]}"; do
     IFS='|' read -r name dir sid auto <<< "$item"
     n=$((n + 1))
     if [ -n "$name" ] && ! confirm_extension_source "$name" "$dir" "$sid" "$auto"; then continue; fi
+    ui_step "$(item_label): отправка изменений в Ариадну"
     [ -f "$dir/Configuration.xml" ] || fail 2 "в $dir нет выгрузки (Configuration.xml)"
     if [ -n "$TARGET_ROOT" ]; then
         target="$TARGET_ROOT/$sid/xml"
@@ -542,18 +799,26 @@ send_platform_help() {
     code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 60 "${auth[@]}" "$url/$version")
     [ "$code" = 200 ] && return 0
     log "Отправка справки платформы $version в Ариадну"
+    ui_step "Загрузка справки платформы $version"
     form=(-F "version=$version" -F "context=@$bin/shcntx_ru.hbk")
     [ -f "$bin/shquery_ru.hbk" ] && form+=(-F "query=@$bin/shquery_ru.hbk")
     code=$(curl -sS -o "$LOG_DIR/platform_help_response.json" -w '%{http_code}' -X POST \
         --max-time 1800 "${auth[@]}" "${form[@]}" "$url")
     if [ "$code" = 200 ]; then
         log "Справка платформы $version загружена"
+        ui_done "Справка платформы $version загружена"
     else
         log "ПРЕДУПРЕЖДЕНИЕ: справка платформы не загружена (HTTP $code): $(cat "$LOG_DIR/platform_help_response.json" 2>/dev/null)"
+        ui_done_warn 'Справка платформы не загрузилась — попробуем в следующий раз'
     fi
 }
 
 project_reindex
 send_platform_help
 log 'Готово: индекс Ариадны обновлён'
+if [ "$UI" = 1 ]; then
+    printf '\n' >&3
+    ui_box "$c_green" "$c_green" 'Готово: индекс Ариадны обновлён'
+    printf '  %sЖурнал: %s%s\n\n' "$c_dim" "$RUN_LOG" "$c_off" >&3
+fi
 exit 0

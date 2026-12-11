@@ -289,3 +289,82 @@ def test_bash_robot_shortens_long_extension_name(tmp_path):
         server.close()
     assert proc.returncode == 0, proc.stdout + proc.stderr
     _check_long(server, proc.stdout)
+
+
+def _run_bash_robot(url, dump, *extra):
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+    import pytest
+    if os.name == 'nt' or shutil.which('bash') is None or shutil.which('curl') is None:
+        pytest.skip('нужны bash и curl (POSIX)')
+    script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.sh'
+    return subprocess.run(['bash', str(script), '--skip-dump', '--full', '--skip-platform-help',
+                           '--dump-dir', str(dump), '--ariadna-url', url, '--project', 'p',
+                           '--timeout-minutes', '1', *extra], capture_output=True, text=True, timeout=300)
+
+
+def test_powershell_robot_logs_user_steps_in_plain_mode(tmp_path):
+    """Без окна консоли (вывод перенаправлен — как у Планировщика) робот пишет простые
+    строки без рамок и индикатора, а в журнале — понятные шаги для установщика."""
+    server = _RecordingAriadna()
+    try:
+        proc, out = _run_ps_robot(server, _dump_with_extensions(tmp_path))
+    finally:
+        server.close()
+    assert proc.returncode == 0, out
+    assert '[шаг] Основная конфигурация: отправка изменений в Ариадну' in out
+    assert '[готово] Расширение «РасширениеКлиента»: передано и проиндексировано' in out
+    assert b'\x1b' not in proc.stdout and proc.stdout.strip()[:2].isdigit()
+
+
+def test_powershell_robot_failure_has_one_clear_phrase(tmp_path):
+    """Нет связи с Ариадной: код 2, в журнале — техническая причина и одна понятная фраза."""
+    import socket
+
+    class _Closed:
+        def __init__(self):
+            with socket.socket() as s:
+                s.bind(('127.0.0.1', 0))
+                self.url = f'http://127.0.0.1:{s.getsockname()[1]}'
+
+    proc, out = _run_ps_robot(_Closed(), _dump_with_extensions(tmp_path), '-NoExtensions')
+    assert proc.returncode == 2, out
+    assert 'ОШИБКА: ' in out
+    assert '[ошибка] Не удалось передать изменения в Ариадну.' in out
+
+
+def test_bash_robot_prints_plain_steps_without_terminal(tmp_path):
+    server = _RecordingAriadna()
+    try:
+        proc = _run_bash_robot(server.url, _dump_with_extensions(tmp_path))
+    finally:
+        server.close()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert '[шаг] Основная конфигурация: отправка изменений в Ариадну' in proc.stdout
+    assert '[готово] Расширение «РасширениеКлиента»: передано и проиндексировано' in proc.stdout
+    assert '\x1b' not in proc.stdout and '╭' not in proc.stdout
+
+
+def test_bash_robot_failure_has_one_clear_phrase(tmp_path):
+    import socket
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        url = f'http://127.0.0.1:{s.getsockname()[1]}'
+    proc = _run_bash_robot(url, _dump_with_extensions(tmp_path), '--no-extensions')
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert '[ошибка] Не удалось передать изменения в Ариадну.' in proc.stdout
+
+
+def test_robot_logo_is_one_replaceable_function():
+    """Логотип НИТИ — одна функция в каждом роботе: заменяется в одном месте."""
+    from pathlib import Path
+    root = Path(__file__).parent.parent / 'scripts'
+    ps = (root / 'update_from_infobase.ps1').read_text(encoding='utf-8-sig')
+    sh = (root / 'update_from_infobase.sh').read_text(encoding='utf-8')
+    assert ps.count('function Get-NitiLogo') == 1 and sh.count('niti_logo() {') == 1
+    # «niti» с квадратом (база 1С) и кружком (ИИ); в старом окне консоли — [] и o.
+    for text in (ps, sh):
+        assert "'  niti_'" in text and '□ · · · ○' in text
+    assert '[] · · · o' in ps and '[] . . . o' in sh
