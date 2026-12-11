@@ -92,7 +92,9 @@ param(
     # Не выгружать — взять то, что уже лежит в DumpDir (выгрузку сделали иначе)
     [switch]$SkipDump,
     # Не отправлять справку платформы (синтакс-помощник) из каталога bin платформы
-    [switch]$SkipPlatformHelp
+    [switch]$SkipPlatformHelp,
+    # Простой построчный вывод (как в журнале) и в окне консоли; без окна — всегда так
+    [switch]$Plain
 )
 
 $ErrorActionPreference = 'Stop'
@@ -101,15 +103,231 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $RunLog = Join-Path $LogDir ("update_{0:yyyyMMdd_HHmmss}.log" -f (Get-Date))
 
 function Write-Log([string]$Message) {
+    # Журнал — всегда; на экран — только в простом режиме (в режиме помощника экран рисуют шаги).
     $line = "{0:yyyy-MM-dd HH:mm:ss}  {1}" -f (Get-Date), $Message
-    Write-Host $line
+    if (-not $script:Ui) { Write-Host $line }
     Add-Content -Path $RunLog -Value $line -Encoding UTF8
 }
 
-function Fail([int]$Code, [string]$Message) {
+function Fail([int]$Code, [string]$Message, [string]$Hint) {
+    # В журнал — техническая причина и одна понятная фраза «[ошибка] что случилось. Что делать.»;
+    # на экран помощника — только понятная фраза и путь к журналу.
     Write-Log "ОШИБКА: $Message"
+    $what = switch ($Code) {
+        1 { 'Не удалось выгрузить конфигурацию из базы 1С.' }
+        2 { 'Не удалось передать изменения в Ариадну.' }
+        default { $Message.Substring(0, 1).ToUpper() + $Message.Substring(1) }
+    }
+    if (-not $Hint) {
+        $Hint = switch ($Code) {
+            1 { 'Проверьте пользователя и пароль 1С, право на Конфигуратор и что база доступна.' }
+            2 { 'Ночью робот повторит попытку сам; если ошибка повторяется — напишите в поддержку и приложите журнал.' }
+            default { 'Проверьте параметры запуска робота.' }
+        }
+    }
+    Write-Log "[ошибка] $what $Hint"
+    if ($script:Ui) {
+        $step = $script:Ui.Text
+        Stop-UiSpinner
+        if ($step) { Write-UiLine $script:Ui.Bad Red $step Red }
+        Write-Host ''
+        Write-UiBox @($what, $Hint) Red @([ConsoleColor]::White, [ConsoleColor]::Gray)
+        Write-Host "  Журнал: $RunLog" -ForegroundColor DarkGray
+        Write-Host ''
+        Close-Ui
+    }
     exit $Code
 }
+
+# ---------------------------------------------------------------- экран
+# Два режима вывода. Окно консоли, в котором сидит человек, — «помощник»: логотип, шаги
+# с индикатором ожидания и итог в рамке; технические подробности (пути, ответы сервера,
+# вывод Конфигуратора) — только в журнал. Иначе (Планировщик, cron, перенаправленный
+# вывод, -Plain) — простые строки журнала, как раньше: без анимации, ввод не ждётся.
+# Строки журнала «[шаг] …», «[готово] …», «[внимание] …», «[ошибка] …» — понятные
+# пользователю шаги: по ним рисует экран и установщик кабинета, читая журнал робота.
+
+function Get-NitiLogo {
+    # Временный логотип НИТИ — клубок и нить Ариадны. Меняется здесь и только здесь.
+    return @(
+        '    .-~~~-.'
+        '   ( ((@)) )~~~~~~~~~~~~~~~~~~~~~  Н И Т И'
+        "    '-~~~-'"
+    )
+}
+
+function Test-FancyConsole {
+    if ($Plain -or $env:NITI_PLAIN) { return $false }
+    if ($Host.Name -ne 'ConsoleHost' -or -not [Environment]::UserInteractive) { return $false }
+    try { return (-not [Console]::IsOutputRedirected) -and [Console]::WindowWidth -gt 20 } catch { return $false }
+}
+
+$script:Ui = $null
+if (Test-FancyConsole) {
+    # Windows Terminal и VS Code рисуют ✓ ✗ и скруглённые рамки; старое окно консоли (conhost,
+    # шрифты Consolas и Lucida Console) — только √ × и прямые углы.
+    $rich = [bool]$env:WT_SESSION -or $env:TERM_PROGRAM -eq 'vscode'
+    $script:Ui = [hashtable]::Synchronized(@{
+        Lock = New-Object object; Stop = $true; Text = ''; Watch = $null
+        Frames = $(if ($rich) { @('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏') } else { @('•∙∙', '∙•∙', '∙∙•', '∙•∙') })
+        Ok = $(if ($rich) { '✓' } else { '√' }); Bad = $(if ($rich) { '✗' } else { '×' })
+        Box = $(if ($rich) { '╭╮╰╯─│' } else { '┌┐└┘─│' })
+        Width = [Math]::Min([Console]::WindowWidth - 1, 78)
+        Fg = [Console]::ForegroundColor; Encoding = [Console]::OutputEncoding
+        Shell = $null; Handle = $null; Runspace = $null
+    })
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+    # Индикатор крутится в отдельном потоке; пустой runspace открывается один раз и быстро
+    # (полный в PowerShell 5.1 открывается секундами).
+    $script:Ui.Runspace = [runspacefactory]::CreateRunspace([Management.Automation.Runspaces.InitialSessionState]::Create())
+    $script:Ui.Runspace.Open()
+}
+
+function Format-UiText([string]$Text, [int]$Room) {
+    if ($Text.Length -le $Room) { return $Text }
+    return $Text.Substring(0, [Math]::Max(1, $Room - 1)) + '…'
+}
+
+function Split-UiText([string]$Text, [int]$Room) {
+    # Перенос по словам; слово длиннее строки — режется. Короткая строка — как есть (с отступом).
+    if ($Text.Length -le $Room) { return @($Text) }
+    $out = @()
+    $line = ''
+    foreach ($word in ($Text -split ' ')) {
+        while ($word.Length -gt $Room) {
+            if ($line) { $out += $line; $line = '' }
+            $out += $word.Substring(0, $Room)
+            $word = $word.Substring($Room)
+        }
+        if (-not $line) { $line = $word }
+        elseif ($line.Length + 1 + $word.Length -le $Room) { $line += ' ' + $word }
+        else { $out += $line; $line = $word }
+    }
+    return @($out + $line)
+}
+
+function Write-UiBox([string[]]$Lines, [ConsoleColor]$Border, [ConsoleColor[]]$Colors) {
+    $b = $script:Ui.Box
+    $inner = $script:Ui.Width - 6
+    Write-Host ('  ' + $b[0] + ([string]$b[4] * ($inner + 2)) + $b[1]) -ForegroundColor $Border
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $color = if ($Colors -and $i -lt $Colors.Count) { $Colors[$i] } else { $script:Ui.Fg }
+        foreach ($text in (Split-UiText $Lines[$i] $inner)) {
+            Write-Host ('  ' + $b[5] + ' ') -ForegroundColor $Border -NoNewline
+            Write-Host $text.PadRight($inner) -ForegroundColor $color -NoNewline
+            Write-Host (' ' + $b[5]) -ForegroundColor $Border
+        }
+    }
+    Write-Host ('  ' + $b[2] + ([string]$b[4] * ($inner + 2)) + $b[3]) -ForegroundColor $Border
+}
+
+function Show-UiHeader([string]$Subtitle) {
+    if (-not $script:Ui) { return }
+    Write-Host ''
+    $logo = @(Get-NitiLogo)
+    $colors = @($logo | ForEach-Object { [ConsoleColor]::Cyan })
+    Write-UiBox ($logo + @('', $Subtitle)) DarkCyan ($colors + @([ConsoleColor]::Gray, [ConsoleColor]::White))
+    Write-Host ''
+}
+
+function Stop-UiSpinner {
+    $ui = $script:Ui
+    if (-not $ui -or -not $ui.Shell) { return }
+    $ui.Stop = $true
+    try { [void]$ui.Shell.EndInvoke($ui.Handle) } catch { }
+    $ui.Shell.Dispose()
+    $ui.Shell = $null
+    [Console]::Write("`r" + (' ' * $ui.Width) + "`r")
+    try { [Console]::CursorVisible = $true } catch { }
+}
+
+function Write-UiLine([string]$Mark, [ConsoleColor]$MarkColor, [string]$Text, [ConsoleColor]$TextColor) {
+    # Строка результата (длинная — с переносом); если идёт шаг — над его индикатором.
+    $ui = $script:Ui
+    [Threading.Monitor]::Enter($ui.Lock)
+    try {
+        [Console]::Write("`r" + (' ' * $ui.Width) + "`r")
+        $first = $true
+        foreach ($part in (Split-UiText $Text ($ui.Width - 6))) {
+            if ($first) { Write-Host "  $Mark " -ForegroundColor $MarkColor -NoNewline } else { Write-Host '    ' -NoNewline }
+            Write-Host $part -ForegroundColor $TextColor
+            $first = $false
+        }
+    } finally { [Threading.Monitor]::Exit($ui.Lock) }
+}
+
+function Start-UiStep([string]$Text) {
+    # Новый шаг: в журнал — «[шаг]», на экран — индикатор ожидания с секундомером.
+    Write-Log "[шаг] $Text"
+    $ui = $script:Ui
+    if (-not $ui) { return }
+    Stop-UiSpinner
+    $ui.Text = $Text
+    $ui.Stop = $false
+    $ui.Watch = [Diagnostics.Stopwatch]::StartNew()
+    try { [Console]::CursorVisible = $false } catch { }
+    $ps = [PowerShell]::Create()
+    $ps.Runspace = $ui.Runspace
+    [void]$ps.AddScript({
+        param($ui)
+        $i = 0
+        while (-not $ui.Stop) {
+            [Threading.Monitor]::Enter($ui.Lock)
+            try {
+                if (-not $ui.Stop) {
+                    $el = $ui.Watch.Elapsed
+                    $clock = if ($el.TotalSeconds -ge 3) { ' {0}:{1:00}' -f [int][Math]::Floor($el.TotalMinutes), $el.Seconds } else { '' }
+                    $frame = $ui.Frames[$i % $ui.Frames.Count]
+                    $room = $ui.Width - 6 - $frame.Length - $clock.Length
+                    $text = if ($ui.Text.Length -le $room) { $ui.Text } else { $ui.Text.Substring(0, [Math]::Max(1, $room - 1)) + '…' }
+                    [Console]::Write("`r  ")
+                    [Console]::ForegroundColor = 'Cyan'; [Console]::Write($frame + ' ')
+                    [Console]::ForegroundColor = $ui.Fg; [Console]::Write($text)
+                    [Console]::ForegroundColor = 'DarkGray'; [Console]::Write($clock + '  ')
+                    [Console]::ForegroundColor = $ui.Fg
+                }
+            } finally { [Threading.Monitor]::Exit($ui.Lock) }
+            $i++
+            [Threading.Thread]::Sleep(120)
+        }
+    }).AddArgument($ui)
+    $ui.Shell = $ps
+    $ui.Handle = $ps.BeginInvoke()
+}
+
+function Complete-UiStep([string]$Text, [switch]$Warning) {
+    # Шаг закончен: «√ текст» (или «! текст» — закончен с предупреждением).
+    if ($Warning) { Write-Log "[внимание] $Text" } else { Write-Log "[готово] $Text" }
+    $ui = $script:Ui
+    if (-not $ui) { return }
+    Stop-UiSpinner
+    if ($Warning) { Write-UiLine '!' Yellow $Text Yellow } else { Write-UiLine $ui.Ok Green $Text $ui.Fg }
+}
+
+function Write-UiWarning([string]$Text) {
+    # Предупреждение посреди шага: шаг продолжается.
+    Write-Log "[внимание] $Text"
+    if ($script:Ui) { Write-UiLine '!' Yellow $Text Yellow }
+}
+
+function Write-UiNote([string]$Text) {
+    Write-Log "[сведения] $Text"
+    if ($script:Ui) { Write-UiLine '•' DarkGray $Text DarkGray }
+}
+
+function Close-Ui {
+    if (-not $script:Ui) { return }
+    Stop-UiSpinner
+    [Console]::ForegroundColor = $script:Ui.Fg
+    try { [Console]::OutputEncoding = $script:Ui.Encoding } catch { }
+}
+
+trap {
+    # Непредвиденная ошибка: подробности — в журнал, на экран — понятная фраза. Код, как и раньше, 1.
+    Write-Log "Исключение: $($_ | Out-String)"
+    Fail 1 "непредвиденная ошибка: $($_.Exception.Message)" 'Подробности — в журнале; если ошибка повторяется, напишите в поддержку и приложите журнал.'
+}
+Show-UiHeader '    Ариадна · обновление индекса конфигурации 1С'
 
 # ---------------------------------------------------------------- параметры
 if (-not $SkipDump) {
@@ -126,6 +344,17 @@ if (-not $SkipDump) {
 }
 if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) { Fail 3 'Нужен curl.exe (есть в Windows 10 1803 и новее)' }
 $AriadnaUrl = $AriadnaUrl.TrimEnd('/')
+$CurlErrors = Join-Path $LogDir 'curl_errors.txt'
+
+function Invoke-Curl([object[]]$CurlArgs) {
+    # curl.exe; его сообщения об ошибках — в журнал, а не поверх экрана.
+    Remove-Item -LiteralPath $CurlErrors -ErrorAction SilentlyContinue
+    $output = & curl.exe --stderr $CurlErrors @CurlArgs
+    if (Test-Path -LiteralPath $CurlErrors) {
+        Get-Content -LiteralPath $CurlErrors -Encoding UTF8 | Where-Object { $_ } | ForEach-Object { Write-Log "  curl: $_" }
+    }
+    return $output
+}
 
 # Что выгружаем и куда: основная конфигурация и расширения — свой каталог и свой источник.
 $Extensions = @($Extensions | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -184,12 +413,16 @@ function Invoke-Dump($Item) {
     if ($ServerDump) { $argv += '-Server' }
     $argv += @('/Out', "`"$out`"", '/DumpResult', "`"$result`"")
     Write-Log ("Выгрузка: {0} ({1})" -f $what, $(if ($incremental) { 'только изменения' } else { 'полная' }))
+    $title = if ($Item.Name) { "Выгрузка расширения «$($Item.Name)» из базы 1С" } else { 'Выгрузка конфигурации из базы 1С' }
+    if (-not $incremental) { $title += ' (первая — полная, это дольше)' }
+    Start-UiStep $title
     $p = Start-Process -FilePath $Platform -ArgumentList $argv -Wait -PassThru -WindowStyle Hidden
     $code = if (Test-Path $result) { (Get-Content $result -Raw).Trim() } else { '' }
     if ($p.ExitCode -ne 0 -or $code -ne '0') {
         if (Test-Path $out) { Get-Content $out -Encoding UTF8 -Tail 30 | ForEach-Object { Write-Log "  1С: $_" } }
         Fail 1 ("Выгрузка не удалась: {0}, код {1}, результат «{2}». Журнал Конфигуратора: {3}" -f $what, $p.ExitCode, $code, $out)
     }
+    Complete-UiStep $(if ($Item.Name) { "Расширение «$($Item.Name)» выгружено" } else { 'Конфигурация выгружена' })
 }
 
 function Invoke-DumpAllExtensions {
@@ -208,13 +441,17 @@ function Invoke-DumpAllExtensions {
     if ($ServerDump) { $argv += '-Server' }
     $argv += @('/Out', "`"$out`"", '/DumpResult', "`"$result`"")
     Write-Log 'Выгрузка: все расширения базы'
+    Start-UiStep 'Выгрузка расширений из базы 1С'
     $p = Start-Process -FilePath $Platform -ArgumentList $argv -Wait -PassThru -WindowStyle Hidden
     $code = if (Test-Path $result) { (Get-Content $result -Raw).Trim() } else { '' }
     if ($p.ExitCode -ne 0 -or $code -ne '0') {
         if (Test-Path $out) { Get-Content $out -Encoding UTF8 -Tail 10 | ForEach-Object { Write-Log "  1С: $_" } }
         Write-Log ("ПРЕДУПРЕЖДЕНИЕ: расширения не выгружены (код {0}, результат «{1}»); обновляется только основная конфигурация" -f $p.ExitCode, $code)
         Remove-Item -LiteralPath $AllExtDir -Recurse -Force -ErrorAction SilentlyContinue
+        Complete-UiStep 'Расширения не выгрузились — обновляется только основная конфигурация' -Warning
+        return
     }
+    Complete-UiStep 'Расширения выгружены'
 }
 
 if (-not $SkipDump) {
@@ -231,6 +468,7 @@ if ($AutoExtensions -and (Test-Path $AllExtDir)) {
     }
     $found = @($Items | Where-Object { $_.Auto } | ForEach-Object { $_.Name })
     Write-Log ("Расширения базы: {0}" -f $(if ($found) { $found -join ', ' } else { 'нет' }))
+    Write-UiNote ("Расширения базы: {0}" -f $(if ($found) { $found -join ', ' } else { 'нет' }))
 }
 
 # ---------------------------------------------------------------- передача и индексация
@@ -279,7 +517,7 @@ function Get-ManifestVersion([string]$Base) {
     # Версия манифеста источника; $null — манифест недоступен (идёт индексация — 409, старый сервер — 404).
     $check = Join-Path $LogDir 'manifest_check.json'
     $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
-    $code = & curl.exe -sS -o $check -w '%{http_code}' --max-time 60 @auth "$Base/manifest"
+    $code = Invoke-Curl (@('-sS', '-o', $check, '-w', '%{http_code}', '--max-time', '60') + $auth + "$Base/manifest")
     if ($code -ne '200') { return $null }
     try { return (Get-Content $check -Raw -Encoding UTF8 | ConvertFrom-Json).version } catch { return $null }
 }
@@ -295,7 +533,7 @@ function Invoke-Refresh($Item, [string]$ZipPath) {
               '--max-time', "$($TimeoutMinutes * 60 + 600)")
     if ($Token) { $curl += @('-H', "Authorization: Bearer $Token") }
     if ($ZipPath) { $curl += @('-F', "xml_archive=@$ZipPath;type=application/zip") }
-    $status = & curl.exe @curl $url
+    $status = Invoke-Curl ($curl + $url)
     $body = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
     if ((Test-LostResponse $status) -and $before) {
         Write-Log "Ответ на передачу не получен (HTTP $status); проверяю, применилась ли выгрузка"
@@ -306,9 +544,10 @@ function Invoke-Refresh($Item, [string]$ZipPath) {
             if ($version -and $version -ne $before) {
                 $projectUrl = $base -replace '/sources/[^/]+$', ''
                 $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
-                $state = & curl.exe -sS --max-time 60 @auth "$projectUrl/status" | ConvertFrom-Json
+                $state = Invoke-Curl (@('-sS', '--max-time', '60') + $auth + "$projectUrl/status") | ConvertFrom-Json
                 if ($state.status -eq 'ready') {
                     Write-Log "Источник «$($Item.Source)»: выгрузка применена, индексация завершена (ответ на передачу был потерян)"
+                    Complete-UiStep "$(Get-ItemLabel $Item): передано и проиндексировано"
                     return
                 }
                 break
@@ -322,6 +561,7 @@ function Invoke-Refresh($Item, [string]$ZipPath) {
     $json = $body | ConvertFrom-Json
     Write-Log ("Источник «{0}»: {1}, {2} с; модулей {3}, процедур {4}" -f $Item.Source, $json.status,
                $json.duration_sec, $json.index.total_modules, $json.index.total_procedures)
+    Complete-UiStep "$(Get-ItemLabel $Item): передано и проиндексировано"
 }
 
 function Test-DeltaApplied([string]$Base, [string]$TargetVersion, [long]$Deadline) {
@@ -330,12 +570,12 @@ function Test-DeltaApplied([string]$Base, [string]$TargetVersion, [long]$Deadlin
     $check = Join-Path $LogDir 'manifest_check.json'
     $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
     while ($script:DeltaStopwatch.ElapsedMilliseconds -lt $Deadline) {
-        $code = & curl.exe -sS -o $check -w '%{http_code}' --max-time 60 @auth "$Base/manifest"
+        $code = Invoke-Curl (@('-sS', '-o', $check, '-w', '%{http_code}', '--max-time', '60') + $auth + "$Base/manifest")
         if ($code -eq '200') {
             $version = (Get-Content $check -Raw -Encoding UTF8 | ConvertFrom-Json).version
             if ($version -ne $TargetVersion) { return $false }
             $projectUrl = $Base -replace '/sources/[^/]+$', ''
-            $state = & curl.exe -sS --max-time 60 @auth "$projectUrl/status" | ConvertFrom-Json
+            $state = Invoke-Curl (@('-sS', '--max-time', '60') + $auth + "$projectUrl/status") | ConvertFrom-Json
             return ($state.status -eq 'ready')
         }
         Start-Sleep -Seconds 15
@@ -359,7 +599,7 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
         $getRemaining = [Math]::Max(1, [int][Math]::Ceiling(($Deadline - $script:DeltaStopwatch.ElapsedMilliseconds) / 1000))
         $getTimeout = [Math]::Min(60, $getRemaining)
         $getArgsWithTimeout = $getArgs + @('--max-time', "$getTimeout")
-        $status = & curl.exe @getArgsWithTimeout "$base/manifest"
+        $status = Invoke-Curl ($getArgsWithTimeout + "$base/manifest")
         if ($status -ne '409' -or $script:DeltaStopwatch.ElapsedMilliseconds -ge $Deadline) { break }
         Write-Log 'Источник занят; повтор запроса манифеста через 5 секунд'
         Start-Sleep -Seconds 5
@@ -376,11 +616,14 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
     if ($baseVersion -and $baseVersion -eq $targetVersion) {
         # Файлы в Ариадне те же, что в выгрузке: передавать и переиндексировать нечего.
         Write-Log "Источник $($Item.Source): без изменений"
+        Complete-UiStep "$(Get-ItemLabel $Item): без изменений"
         Remove-Item $zip -ErrorAction SilentlyContinue
         return $true
     }
     Write-Log ("Источник {0}: передаётся разница — файлов {1}, {2:N1} МБ" -f $Item.Source, $changed,
                ((Get-Item $zip).Length / 1MB))
+    $script:Ui_Delta = "изменённых файлов {0}, {1}" -f $changed, (Format-Size (Get-Item $zip).Length)
+    if ($script:Ui) { $script:Ui.Text = "$(Get-ItemLabel $Item): передаются изменения ($script:Ui_Delta)" }
     # reindex=0: Ариадна только применяет разницу; проект переиндексируется один раз в конце.
     $curl = @('-sS', '-o', $resp, '-w', '%{http_code}', '-X', 'POST', '-F', 'reindex=0',
               '-F', 'wait=1', '-F', "base_version=$baseVersion", '-F', "target_manifest=<$target",
@@ -391,7 +634,7 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
         if ($leftMs -le 0) { Fail 2 'Истёк общий тайм-аут обновления до отправки разницы' }
         $remaining = [Math]::Max(1, [int][Math]::Ceiling($leftMs / 1000))
         $postArgs = $curl + @('-F', "timeout=$remaining", '--max-time', "$($remaining + 60)")
-        $status = & curl.exe @postArgs "$base/delta"
+        $status = Invoke-Curl ($postArgs + "$base/delta")
         $body = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
         if ($status -eq '409' -and $Attempt -eq 1 -and $body -match 'изменил') {
             Write-Log 'Манифест изменился во время передачи; пересобираю разницу'
@@ -408,6 +651,7 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
         if (Test-DeltaApplied $base $targetVersion $Deadline) {
             $script:NeedReindex = $true
             Write-Log "Источник $($Item.Source): разница применена (ответ на передачу был потерян)"
+            Complete-UiStep "$(Get-ItemLabel $Item): изменения переданы ($script:Ui_Delta)"
             Remove-Item $zip -ErrorAction SilentlyContinue
             return $true
         }
@@ -417,10 +661,12 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
     if ($json.status -eq 'applied') {
         $script:NeedReindex = $true
         Write-Log ("Источник {0}: разница принята за {1} с, индексация — после всех источников" -f $Item.Source, $json.duration_sec)
+        Complete-UiStep "$(Get-ItemLabel $Item): изменения переданы ($script:Ui_Delta)"
     } else {
         # Ариадна без reindex=0 (старая версия) индексирует сразу.
         Write-Log ("Источник {0}: {1}, {2} с; модулей {3}, процедур {4}" -f $Item.Source, $json.status,
                    $json.duration_sec, $json.index.total_modules, $json.index.total_procedures)
+        Complete-UiStep "$(Get-ItemLabel $Item): изменения переданы и проиндексированы"
     }
     Remove-Item $zip -ErrorAction SilentlyContinue
     return $true
@@ -431,7 +677,7 @@ function Get-ProjectStatus {
     $out = Join-Path $LogDir 'project_status.json'
     $curlArgs = @('-sS', '-o', $out, '-w', '%{http_code}', '--max-time', '60')
     if ($Token) { $curlArgs += @('-H', "Authorization: Bearer $Token") }
-    $code = & curl.exe @curlArgs "$AriadnaUrl/api/projects/$([uri]::EscapeDataString($Project))/status"
+    $code = Invoke-Curl ($curlArgs + "$AriadnaUrl/api/projects/$([uri]::EscapeDataString($Project))/status")
     if ($code -ne '200') { return $null }
     try { return (Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
 }
@@ -451,8 +697,9 @@ function Invoke-ProjectReindex {
               '-H', 'Accept: application/json')
     if ($Token) { $curlArgs += @('-H', "Authorization: Bearer $Token") }
     Write-Log 'Переиндексация проекта'
+    Start-UiStep 'Обновление индекса Ариадны'
     while ($true) {
-        $code = & curl.exe @curlArgs $url
+        $code = Invoke-Curl ($curlArgs + $url)
         $answer = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
         $started = $code -eq '200' -and $answer -notmatch 'already_running'
         if ($started) { break }
@@ -470,10 +717,27 @@ function Invoke-ProjectReindex {
         if ($state -and $state.status -ne 'indexing') { break }
         if ($sw.ElapsedMilliseconds -ge $limit) { Fail 2 "Переиндексация не закончилась за $TimeoutMinutes мин" }
         $now = [int]($sw.ElapsedMilliseconds / 60000)
-        if ($now -gt $minute) { $minute = $now; Write-Host "  … идёт переиндексация $minute мин" }
+        if ($now -gt $minute -and -not $script:Ui) { $minute = $now; Write-Host "  … идёт переиндексация $minute мин" }
     }
     if ($state.status -ne 'ready') { Fail 2 "Переиндексация проекта завершилась ошибкой: $($state.error)" }
     Write-Log ("Проект переиндексирован за {0:N0} с" -f ($sw.ElapsedMilliseconds / 1000))
+    Complete-UiStep ("Индекс Ариадны обновлён за {0}" -f (Format-Duration $sw.Elapsed))
+}
+
+function Format-Size([long]$Bytes) {
+    if ($Bytes -lt 1MB) { return '{0:N0} КБ' -f [Math]::Max(1, [Math]::Ceiling($Bytes / 1KB)) }
+    return '{0:N1} МБ' -f ($Bytes / 1MB)
+}
+
+function Format-Duration([TimeSpan]$Span) {
+    if ($Span.TotalSeconds -lt 60) { return '{0:N0} с' -f $Span.TotalSeconds }
+    return '{0} мин {1} с' -f [int][Math]::Floor($Span.TotalMinutes), $Span.Seconds
+}
+
+function Get-ItemLabel($Item) {
+    # Как источник называется на экране: основная конфигурация или расширение.
+    if ($Item.Name) { return "Расширение «$($Item.Name)»" }
+    return 'Основная конфигурация'
 }
 
 function Get-ExtensionLabel([string]$Dir) {
@@ -497,11 +761,13 @@ function Confirm-ExtensionSource($Item) {
     if (-not $label) { $label = $Item.Name }
     [System.IO.File]::WriteAllText($labelFile, $label, (New-Object System.Text.UTF8Encoding $false))
     $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
-    $code = & curl.exe -sS -o $resp -w '%{http_code}' -X POST --max-time 120 @auth -F "label=<$labelFile" $url
+    $code = Invoke-Curl (@('-sS', '-o', $resp, '-w', '%{http_code}', '-X', 'POST', '--max-time', '120') + $auth +
+                         @('-F', "label=<$labelFile", $url))
     if ($code -eq '201') { Write-Log "Источник-расширение «$($Item.Source)» создан в проекте" }
     if ($code -eq '200' -or $code -eq '201') { return $true }
     $body = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
     Write-Log "ПРЕДУПРЕЖДЕНИЕ: источник для расширения «$($Item.Name)» недоступен (HTTP $code): $body"
+    if ($Item.Auto) { Write-UiWarning "Расширение «$($Item.Name)» пропущено: Ариадна не дала создать для него источник (подробности в журнале)" }
     # Явно перечисленные расширения (-Extensions) передаются как раньше: источник мог создать администратор.
     return (-not $Item.Auto)
 }
@@ -519,19 +785,22 @@ function Send-PlatformHelp {
     }
     $url = "$AriadnaUrl/api/projects/$([uri]::EscapeDataString($Project))/platform-help"
     $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
-    $code = & curl.exe -sS -o NUL -w '%{http_code}' --max-time 60 @auth "$url/$version"
+    $code = Invoke-Curl (@('-sS', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '60') + $auth + "$url/$version")
     if ($code -eq '200') { return }
     Write-Log "Отправка справки платформы $version в Ариадну"
+    Start-UiStep "Загрузка справки платформы $version"
     $resp = Join-Path $LogDir 'platform_help_response.json'
     $form = @('-F', "version=$version", '-F', "context=@$context")
     $query = Join-Path $bin 'shquery_ru.hbk'
     if (Test-Path $query) { $form += @('-F', "query=@$query") }
-    $code = & curl.exe -sS -o $resp -w '%{http_code}' -X POST --max-time 1800 @auth @form $url
+    $code = Invoke-Curl (@('-sS', '-o', $resp, '-w', '%{http_code}', '-X', 'POST', '--max-time', '1800') + $auth + $form + $url)
     if ($code -eq '200') {
         Write-Log "Справка платформы $version загружена"
+        Complete-UiStep "Справка платформы $version загружена"
     } else {
         $body = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
         Write-Log "ПРЕДУПРЕЖДЕНИЕ: справка платформы не загружена (HTTP $code): $body"
+        Complete-UiStep 'Справка платформы не загрузилась — попробуем в следующий раз' -Warning
     }
 }
 
@@ -540,6 +809,7 @@ $n = 0
 foreach ($item in $Items) {
     $n++
     if ($item.Name -and -not (Confirm-ExtensionSource $item)) { continue }
+    Start-UiStep "$(Get-ItemLabel $item): отправка изменений в Ариадну"
     if (-not (Test-Path (Join-Path $item.Dir 'Configuration.xml'))) {
         Fail 2 "В $($item.Dir) нет выгрузки (Configuration.xml)"
     }
@@ -578,4 +848,11 @@ foreach ($item in $Items) {
 Invoke-ProjectReindex
 Send-PlatformHelp
 Write-Log 'Готово: индекс Ариадны обновлён'
+if ($script:Ui) {
+    Write-Host ''
+    Write-UiBox @('Готово: индекс Ариадны обновлён') Green @([ConsoleColor]::Green)
+    Write-Host "  Журнал: $RunLog" -ForegroundColor DarkGray
+    Write-Host ''
+    Close-Ui
+}
 exit 0
