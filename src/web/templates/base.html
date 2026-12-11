@@ -21,6 +21,7 @@
        font-family в токенах. #}
     <link rel="stylesheet" href="/static/fonts.css?v={{ asset_v }}">
     <link rel="stylesheet" href="/static/style.css?v={{ asset_v }}">
+    {% if brand == 'niti' %}<link rel="stylesheet" href="/static/brand-niti.css?v={{ asset_v }}">{% endif %}
     <script>
         // Тема ставится ДО отрисовки — иначе при сохранённой тёмной теме
         // страница успевает мигнуть светлым фоном. Скрипт синхронный и
@@ -104,6 +105,10 @@
 {% endmacro %}
 {# Меню сервера / пользователя: локально — значок, на сервере — имя и роль. #}
 {% macro account_items() %}
+{% if brand_home %}
+<a class="menu-item" href="{{ brand_home }}">← Кабинет niti</a>
+<hr>
+{% endif %}
 {% if auth_user %}
 <div class="menu-note">{{ auth_user.name }} · {{ auth_user.role|role }}</div>
 <hr>
@@ -137,6 +142,7 @@
 {% endmacro %}
 <a class="skip-link" href="#main">Перейти к содержимому</a>
 <header class="appbar">
+    {% if brand_home and not (project is defined and project) %}<a href="{{ brand_home }}" class="brand-home" title="Вернуться в кабинет niti">← Кабинет</a>{% endif %}
     <a href="/" class="brand" title="Ариадна — все проекты">
         {#
           Размеры и цвета заданы атрибутами, а не только через CSS: если

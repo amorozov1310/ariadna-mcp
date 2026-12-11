@@ -99,3 +99,28 @@ def test_key_file_is_private(tmp_path):
     import sys
     if sys.platform != 'win32':
         assert oct(os.stat(tmp_path / '.web-session.key').st_mode & 0o777) == '0o600'
+
+
+def test_niti_brand_only_by_environment(web, monkeypatch):  # noqa: F811
+    from src.web.app import templates
+    manager, client, h = web
+    page = client.get('/', headers=h['admin']).text
+    assert 'brand-niti.css' not in page and 'brand-home' not in page           # локальный запуск — как раньше
+    monkeypatch.setitem(templates.env.globals, 'brand', 'niti')
+    monkeypatch.setitem(templates.env.globals, 'brand_home', 'https://my.example.test')
+    page = client.get('/', headers=h['admin']).text
+    assert 'brand-niti.css' in page and 'href="https://my.example.test" class="brand-home"' in page
+    assert client.get('/static/brand-niti.css').status_code == 200
+
+
+def test_web_session_cannot_reindex_or_upload(web):  # noqa: F811
+    manager, client, h = web
+    tid = _token_id(client, h['admin'], 'Клиент')
+    path = _link(client, h['admin'], tid)
+    client.cookies.clear()
+    client.get(path, follow_redirects=False)
+    for denied in ('/api/projects/alpha/reindex', '/api/projects/alpha/sources/main/refresh',
+                   '/api/projects/alpha/sources/main/delta', '/api/projects/alpha/platform-help'):
+        r = client.post(denied, headers={'Accept': 'application/json'})
+        assert r.status_code == 403 and 'из кабинета' in r.json()['detail'], denied
+    assert client.post('/api/projects/alpha/reindex', headers=h['scoped_user']).status_code != 403  # токен — как раньше

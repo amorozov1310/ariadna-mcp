@@ -5,6 +5,7 @@ Routes split into routes_projects, routes_search, routes_playground.
 
 import logging
 import os
+import re
 import traceback
 from pathlib import Path
 
@@ -172,6 +173,12 @@ def _asset_version() -> str:
 
 templates.env.globals['all_projects'] = pass_context(_all_projects)
 templates.env.globals['asset_v'] = _asset_version()
+# Оформление сервера SaaS (docs/team.md): ARIADNA_BRAND=niti — палитра niti «Графит»,
+# ARIADNA_BRAND_HOME — адрес кабинета для ссылки «← Кабинет». Без переменных — как раньше.
+_brand = os.environ.get('ARIADNA_BRAND', '').strip().lower()
+templates.env.globals['brand'] = _brand if _brand == 'niti' else ''
+_brand_home = os.environ.get('ARIADNA_BRAND_HOME', '').strip()
+templates.env.globals['brand_home'] = _brand_home if re.match(r'^https://[A-Za-z0-9.-]+(/[^\s"<>]*)?$', _brand_home) else ''
 templates.env.globals['registry_readonly_reason'] = _registry_readonly_reason
 templates.env.globals['registry_quarantine'] = _registry_quarantine
 templates.env.globals['registry_write_blocked_text'] = REGISTRY_WRITE_BLOCKED_TEXT

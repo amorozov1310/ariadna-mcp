@@ -44,6 +44,9 @@ _SERVER_ADMIN_GET = _ADMIN_GET
 # Проект в пути: /projects/<id>…, /api/projects/<id>… (кроме формы создания).
 _PROJECT_PATH = re.compile(r'^/(?:api/)?projects/([^/]+)(?:/|$)')
 
+# Что недоступно сессии входа по ссылке (src/web_sessions.py), даже с ролью «пользователь».
+_WEB_SESSION_DENIED = re.compile(r'^/api/projects/[^/]+/(reindex$|platform-help|sources/)')
+
 _stores: dict[str, TokenStore] = {}  # резерв для запуска Web UI без main.py
 _DELTA_ROUTE = re.compile(r'^/api/projects/[^/]+/sources/[^/]+/delta$')
 
@@ -124,8 +127,8 @@ async def auth_middleware(request: Request, call_next):
     path = request.url.path
     if not store.enabled() or _PUBLIC.match(path):
         return await _call_next_with_delta_limit(request, call_next)
-    user = store.verify(bearer(request.headers.get('authorization'))
-                        or request.cookies.get(COOKIE))
+    credential = bearer(request.headers.get('authorization')) or request.cookies.get(COOKIE)
+    user = store.verify(credential)
     if user is None:
         if _wants_json(request):
             return JSONResponse({'detail': 'Нужен токен Ариадны: Authorization: Bearer <токен>'},
@@ -158,6 +161,15 @@ async def auth_middleware(request: Request, call_next):
                 return JSONResponse({'detail': message}, status_code=403)
             from .app import http_exception_handler
             return await http_exception_handler(request, HTTPException(403, message))
+    # Сессия входа по ссылке из кабинета — только просмотр и поиск: без переиндексации,
+    # загрузки выгрузок и справки (это делают робот и кабинет своими токенами).
+    if (credential or '').startswith('ws1.') and request.method in ('POST', 'PUT', 'DELETE') \
+            and _WEB_SESSION_DENIED.match(path):
+        message = 'Это действие выполняется из кабинета, а не из браузерной сессии Ариадны.'
+        if _wants_json(request):
+            return JSONResponse({'detail': message}, status_code=403)
+        from .app import http_exception_handler
+        return await http_exception_handler(request, HTTPException(403, message))
     # DELETE — то же, что POST …/delete: действие администратора.
     admin_only = (_ADMIN_POST.match(path) if request.method in ('POST', 'DELETE')
                   else _ADMIN_GET.match(path))
