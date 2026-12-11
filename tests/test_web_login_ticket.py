@@ -128,3 +128,9 @@ def test_web_session_cannot_reindex_or_upload(web):  # noqa: F811
         r = client.post(denied, headers={'Accept': 'application/json'})
         assert r.status_code == 403 and 'из кабинета' in r.json()['detail'], denied
     assert client.post('/api/projects/alpha/reindex', headers=h['scoped_user']).status_code != 403  # токен — как раньше
+
+
+def test_status_reports_index_bytes(web):  # noqa: F811
+    manager, client, h = web
+    body = client.get('/api/projects/alpha/status', headers=h['admin']).json()
+    assert isinstance(body['index_bytes'], int) and body['index_bytes'] >= 0

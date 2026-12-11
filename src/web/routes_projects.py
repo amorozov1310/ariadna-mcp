@@ -1,5 +1,6 @@
 """Routes: project CRUD, source management, indexing."""
 
+import os
 import logging
 
 from fastapi import APIRouter, Depends, Request, UploadFile, File, Form, HTTPException
@@ -299,7 +300,20 @@ async def project_status(project_id: str):
         "error": pm.index_error(project_id) if project.status == 'error' else '',
         # Есть разница, принятая без индексации (delta с reindex=0): нужна переиндексация проекта.
         "pending_reindex": pm.pending_reindex(project_id),
+        # Размер файла индекса (с журналом WAL) — для лимитов тарифа в кабинете SaaS.
+        "index_bytes": _index_bytes(pm, project_id),
     })
+
+
+def _index_bytes(pm, project_id: str) -> int:
+    path = pm._index_path(project_id)
+    total = 0
+    for suffix in ('', '-wal'):
+        try:
+            total += os.path.getsize(f'{path}{suffix}')
+        except OSError:
+            pass
+    return total
 
 
 @router.post("/api/projects/{project_id}/sources/{source_id}/update",
