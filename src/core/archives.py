@@ -103,13 +103,14 @@ def _spool(fileobj: BinaryIO, directory: Path) -> Path:
 
 
 def extract_archive(fileobj: BinaryIO, filename: str, dest: Path,
-                    allowed_root: Path | None = None) -> None:
+                    allowed_root: Path | None = None, prune=None) -> None:
     """Проверить и распаковать архив в dest, заменив его содержимое целиком.
 
     Формат — по расширению (.zip, .tar.gz/.tgz); иначе пробуется zip, затем tar.
     UnsafeArchiveError (подкласс ValueError) — архив отклонён, dest не тронут.
     allowed_root — граница удаления прежней выгрузки (каталог проекта);
     по умолчанию — родитель родителя dest.
+    prune(staging) — убрать ненужное из распакованного до замены dest.
     """
     dest = Path(dest)
     root = Path(allowed_root) if allowed_root is not None else dest.parent.parent
@@ -141,6 +142,8 @@ def extract_archive(fileobj: BinaryIO, filename: str, dest: Path,
         # Распакованные файлы сразу после записи проверяет антивирус —
         # переименование каталога и удаление старого на Windows ненадолго
         # падают с «Отказано в доступе» (см. fsretry).
+        if prune is not None:
+            prune(staging)
         result = remove_path_safely(dest, root)
         if not result:
             raise OSError(result.reason or f'Не удалось удалить прежнюю выгрузку {dest}')

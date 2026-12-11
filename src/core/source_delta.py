@@ -223,11 +223,40 @@ def _safe_tree(root: Path) -> None:
                 raise DeltaError(f"Ссылка или специальный файл в каталоге выгрузки: {item}")
 
 
-def _managed(path: str) -> bool:
-    """Путь входит в область разницы: не журнал и не макет, кроме места схемы
-    компоновки. Вид макета проверяет manifest() по описанию макета."""
+def is_vendor_path(path: str) -> bool:
+    """Ext/ParentConfigurations — файлы .cf поставки (у крупных типовых больше гигабайта): Ариадна их
+    не читает, сервер их не хранит и в разницу они не входят."""
     parts = PurePosixPath(path).parts
-    if any(part.casefold() == 'logs' for part in parts):
+    return len(parts) >= 2 and parts[0].casefold() == 'ext' and parts[1].casefold() == 'parentconfigurations'
+
+
+def prune_unused(root: Path) -> None:
+    """Удалить из выгрузки то, что Ариадна не читает: поставку (Ext/ParentConfigurations) и
+    макеты, кроме схем компоновки. Набор файлов совпадает с областью manifest()."""
+    root = Path(root)
+    if not root.is_dir():
+        return
+    for base, dirs, names in os.walk(root, topdown=True, followlinks=False):
+        rel_base = Path(base).relative_to(root).as_posix()
+        for d in list(dirs):
+            rel = d if rel_base == '.' else f'{rel_base}/{d}'
+            if is_vendor_path(rel + '/x'):
+                shutil.rmtree(Path(base) / d)
+                dirs.remove(d)
+        for name in names:
+            rel = name if rel_base == '.' else f'{rel_base}/{name}'
+            parts = PurePosixPath(rel).parts
+            if any(part.casefold() == 'logs' for part in parts):
+                continue
+            if not _managed(rel) or (is_dcs_template_path(rel) and not is_dcs_template(root, rel)):
+                (Path(base) / name).unlink()
+
+
+def _managed(path: str) -> bool:
+    """Путь входит в область разницы: не журнал, не поставка и не макет, кроме места
+    схемы компоновки. Вид макета проверяет manifest() по описанию макета."""
+    parts = PurePosixPath(path).parts
+    if any(part.casefold() == 'logs' for part in parts) or is_vendor_path(path):
         return False
     return is_dcs_template_path(path) or not any(part.casefold().startswith("template.") for part in parts)
 
@@ -515,7 +544,7 @@ def _apply_locked(root: Path, archive: BinaryIO, target_manifest: dict, base_ver
     total = 0
     for raw, spec in desired.items():
         rel = _path(raw)
-        if not _managed(rel):
+        if not _managed(rel) and not is_vendor_path(rel):
             raise DeltaError(f"Файл исключён из области разницы: {rel}")
         if not isinstance(spec, dict) or not isinstance(spec.get("size"), int) or spec["size"] < 0:
             raise DeltaError(f"Некорректный размер файла: {rel}")
@@ -531,6 +560,9 @@ def _apply_locked(root: Path, archive: BinaryIO, target_manifest: dict, base_ver
                                                  separators=(",", ":")).encode()).hexdigest()
     if target_manifest.get("version") != desired_version:
         raise DeltaError("Версия целевого манифеста не соответствует его содержимому")
+    # Робот до 1.13 передаёт и поставку (Ext/ParentConfigurations): версия считается по его
+    # манифесту целиком, а сами файлы поставки сервер не принимает и не хранит.
+    normalized = {p: v for p, v in normalized.items() if not is_vendor_path(p)}
 
     workspace.mkdir(parents=True, exist_ok=True)
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -550,6 +582,8 @@ def _apply_locked(root: Path, archive: BinaryIO, target_manifest: dict, base_ver
             for info in all_infos:
                 entry_name = info.filename.rstrip('/') if info.is_dir() else info.filename
                 rel_name = _path(entry_name)
+                if is_vendor_path(rel_name) or rel_name.casefold() == 'ext/parentconfigurations':
+                    continue
                 if not _managed(rel_name):
                     raise DeltaError(f"Файл исключён из области разницы: {rel_name}")
                 mode = info.external_attr >> 16
@@ -574,6 +608,8 @@ def _apply_locked(root: Path, archive: BinaryIO, target_manifest: dict, base_ver
             _validate_path_set(zip_files)
             for info in infos:
                 rel = _path(info.filename)
+                if is_vendor_path(rel):
+                    continue
                 spec = normalized.get(rel)
                 if spec is None:
                     raise DeltaError(f"Файл архива отсутствует в целевом манифесте: {rel}")

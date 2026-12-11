@@ -43,6 +43,9 @@ def _managed(path: str) -> bool:
     parts = Path(path).parts
     if any(part.casefold() == 'logs' for part in parts):
         return False
+    # Поставка (файлы .cf поставщика) — Ариадна её не читает и не хранит.
+    if len(parts) >= 2 and parts[0].casefold() == 'ext' and parts[1].casefold() == 'parentconfigurations':
+        return False
     return _is_dcs_template_path(path) or not any(part.casefold().startswith('template.') for part in parts)
 
 

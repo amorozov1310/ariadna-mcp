@@ -484,7 +484,7 @@ dcs_templates() {
 slim_tar() {
     # tar.gz выгрузки $2 без макетов (кроме схем компоновки) и журналов.
     local archive="$1" dir="$2" list="$LOG_DIR/tar_files.lst"
-    { (cd "$dir" && find . -type f ! -name 'Template.*' ! -path './logs/*'); dcs_templates "$dir"; } > "$list" \
+    { (cd "$dir" && find . -type f ! -name 'Template.*' ! -path './logs/*' ! -ipath './Ext/ParentConfigurations/*'); dcs_templates "$dir"; } > "$list" \
         || fail 2 'не удалось составить список файлов'
     tar -czf "$archive" -C "$dir" --no-recursion -T "$list" || fail 2 'не удалось собрать архив'
     rm -f "$list"
@@ -763,7 +763,7 @@ for item in "${ITEMS[@]}"; do
         # --delete — зеркало: удалённые в базе файлы удаляются и в Ариадне.
         # Схемы компоновки включаются до общего исключения макетов (порядок фильтров rsync).
         dcs_templates "$dir" | sed 's|^\.||; s|^|+ |' > "$LOG_DIR/rsync_dcs.lst"
-        rsync -a --delete --filter="merge $LOG_DIR/rsync_dcs.lst" --exclude='Template.*' --exclude='logs/' \
+        rsync -a --delete --filter="merge $LOG_DIR/rsync_dcs.lst" --exclude='Template.*' --exclude='logs/' --exclude='/Ext/ParentConfigurations/' \
             "$dir/" "$target/" || fail 2 "rsync завершился с ошибкой"
         rm -f "$LOG_DIR/rsync_dcs.lst"
         refresh "$sid" ''

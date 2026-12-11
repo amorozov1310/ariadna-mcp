@@ -169,7 +169,7 @@ def test_two_managers_share_source_reservation(tmp_path, monkeypatch):
     finish_extraction = threading.Event()
     outcomes = []
 
-    def slow_extract(_archive, _filename, dest, allowed_root=None):
+    def slow_extract(_archive, _filename, dest, allowed_root=None, prune=None):
         extraction_entered.set()
         assert finish_extraction.wait(3)
         dest.mkdir(parents=True, exist_ok=True)

@@ -530,7 +530,8 @@ function Get-DcsTemplates([string]$Dir) {
 }
 
 function New-SlimZip([string]$Dir, [string]$ZipPath) {
-    # ZIP без макетов (Template.*), кроме схем компоновки: .NET ZipArchive, архивы больше 2 ГБ тоже.
+    # ZIP без макетов (Template.*), кроме схем компоновки, и без поставки (Ext\ParentConfigurations):
+    # .NET ZipArchive, архивы больше 2 ГБ тоже.
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     if (Test-Path $ZipPath) { Remove-Item $ZipPath }
     $root = (Resolve-Path $Dir).Path.TrimEnd('\') + '\'
@@ -540,6 +541,8 @@ function New-SlimZip([string]$Dir, [string]$ZipPath) {
         Get-ChildItem -Path $Dir -Recurse -File |
             Where-Object { $_.Name -notlike 'Template.*' -or $dcs.Contains($_.FullName) } | ForEach-Object {
             $rel = $_.FullName.Substring($root.Length).Replace('\', '/')
+            # Поставка (файлы .cf поставщика, у крупных типовых больше гигабайта) Ариадне не нужна.
+            if ($rel -like 'Ext/ParentConfigurations/*') { return }
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $zip, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Fastest) | Out-Null
         }
@@ -856,7 +859,7 @@ foreach ($item in $Items) {
         $target = Join-Path $TargetRoot "$($item.Source)\xml"
         Write-Log "Копирование в $target"
         # /MIR — зеркало: удалённые в базе файлы удаляются и в Ариадне.
-        & robocopy.exe $item.Dir $target /MIR /XF 'Template.*' /XD logs /R:2 /W:5 /NP /NFL /NDL /NJH /NJS | Out-Null
+        & robocopy.exe $item.Dir $target /MIR /XF 'Template.*' /XD logs (Join-Path $item.Dir 'Ext\ParentConfigurations') /R:2 /W:5 /NP /NFL /NDL /NJH /NJS | Out-Null
         if ($LASTEXITCODE -ge 8) { Fail 2 "robocopy завершился с кодом $LASTEXITCODE" }
         # Схемы компоновки — отдельно: /XF исключает все макеты.
         $srcRoot = (Resolve-Path $item.Dir).Path.TrimEnd('\')

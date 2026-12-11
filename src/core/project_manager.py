@@ -1968,7 +1968,8 @@ class ProjectManager:
             xml_path = ''
             if xml_archive is not None:
                 extract_archive(xml_archive, xml_archive_filename, source_dir / 'xml',
-                                allowed_root=self.projects_dir / project_id)
+                                allowed_root=self.projects_dir / project_id,
+                                prune=source_delta.prune_unused)
                 xml_path = f'sources/{source_id}/xml'
             elif (source_dir / 'xml').exists():
                 xml_path = f'sources/{source_id}/xml'
@@ -2065,7 +2066,8 @@ class ProjectManager:
             if not result:
                 raise OSError(f"Не удалось удалить кэш манифеста источника: {result.reason}")
             extract_archive(xml_archive, xml_archive_filename, source_dir / 'xml',
-                            allowed_root=self.projects_dir / project_id)
+                            allowed_root=self.projects_dir / project_id,
+                            prune=source_delta.prune_unused)
             changes['xml_path'] = f'sources/{source_id}/xml'
 
         # Update metadata fields
@@ -2512,9 +2514,19 @@ class ProjectManager:
                     # R2/R7: только путь своего источника на свежем снимке.
                     registered = bool(self._save_registry(register))
                 try:
-                    return source_delta.apply(root, archive, target_manifest, base_version, current,
-                                              workspace, lock_held=True,
-                                              journal_context={'prior_xml_path': prior_xml_path})
+                    result = source_delta.apply(root, archive, target_manifest, base_version, current,
+                                                workspace, lock_held=True,
+                                                journal_context={'prior_xml_path': prior_xml_path})
+                    try:
+                        # Поставка, оставшаяся от прежних полных загрузок, — вне области разницы.
+                        vendor = next((d for d in (root / 'Ext').iterdir()
+                                       if d.is_dir() and d.name.casefold() == 'parentconfigurations'), None) \
+                            if (root / 'Ext').is_dir() else None
+                        if vendor is not None:
+                            shutil.rmtree(vendor)
+                    except OSError as e:
+                        logger.warning('Не удалось удалить поставку из выгрузки %s: %s', root, e)
+                    return result
                 except Exception:
                     if registered:
                         def compensate(disk, parsed):
