@@ -924,3 +924,51 @@ def test_dcs_round_trip_and_old_robot_keeps_server_schemas(tmp_path, monkeypatch
     new_target = {**_target(files), "templates": "dcs"}
     source_delta.apply(server, _archive({}), new_target, current["version"], current)
     assert not (server / Path(*DCS_PATH.split("/"))).exists()
+
+
+# ------------------------------------------------------------ поставка (Ext/ParentConfigurations)
+def test_vendor_files_are_outside_delta_and_old_robot_delta_is_accepted(tmp_path):
+    import importlib.util
+
+    root = tmp_path / "xml"
+    (root / "Ext" / "ParentConfigurations").mkdir(parents=True)
+    (root / "Ext" / "ParentConfigurations" / "Поставка.cf").write_bytes(b"CF" * 100)
+    (root / "Ext" / "ParentConfigurations.bin").write_bytes(b"support")
+    (root / "Module.bsl").write_bytes(b"old")
+    current = source_delta.manifest(root, tmp_path / "cache.json")
+    assert "Ext/ParentConfigurations.bin" in current["files"]
+    assert not any("ParentConfigurations/" in p for p in current["files"])
+    # Робот до 1.13: целевой манифест и архив содержат поставку — сервер её не берёт.
+    desired = {"Ext/ParentConfigurations.bin": b"support", "Module.bsl": b"new",
+               "Ext/ParentConfigurations/Поставка.cf": b"CF2" * 100}
+    result = source_delta.apply(root, _archive({"Module.bsl": b"new",
+                                                "Ext/ParentConfigurations/Поставка.cf": b"CF2" * 100}),
+                                _target(desired), current["version"], current)
+    assert result["applied"] == 1 and (root / "Module.bsl").read_bytes() == b"new"
+    assert (root / "Ext" / "ParentConfigurations" / "Поставка.cf").read_bytes() == b"CF" * 100  # не тронута
+    spec = importlib.util.spec_from_file_location("build_delta", Path("scripts/build_delta.py"))
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    assert not builder._managed("Ext/ParentConfigurations/Поставка.cf")
+    assert builder._managed("Ext/ParentConfigurations.bin")
+
+
+def test_prune_unused_keeps_dcs_and_support_info(tmp_path):
+    root = tmp_path / "xml"
+    rep = root / "Reports" / "Отчет" / "Templates"
+    (rep / "Схема" / "Ext").mkdir(parents=True)
+    (rep / "Печать" / "Ext").mkdir(parents=True)
+    (rep / "Схема.xml").write_bytes(b"<TemplateType>DataCompositionSchema</TemplateType>")
+    (rep / "Схема" / "Ext" / "Template.xml").write_bytes(b"dcs")
+    (rep / "Печать.xml").write_bytes(b"<TemplateType>SpreadsheetDocument</TemplateType>")
+    (rep / "Печать" / "Ext" / "Template.xml").write_bytes(b"mxl")
+    (root / "Ext" / "ParentConfigurations").mkdir(parents=True)
+    (root / "Ext" / "ParentConfigurations" / "Поставка.cf").write_bytes(b"cf")
+    (root / "Ext" / "ParentConfigurations.bin").write_bytes(b"support")
+    before = source_delta.manifest(root, tmp_path / "c1.json")
+    source_delta.prune_unused(root)
+    assert (rep / "Схема" / "Ext" / "Template.xml").exists()
+    assert not (rep / "Печать" / "Ext" / "Template.xml").exists() and (rep / "Печать.xml").exists()
+    assert not (root / "Ext" / "ParentConfigurations").exists()
+    assert (root / "Ext" / "ParentConfigurations.bin").exists()
+    assert source_delta.manifest(root, tmp_path / "c2.json")["version"] == before["version"]

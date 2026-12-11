@@ -195,3 +195,18 @@ def test_rejected_update_keeps_previous_dump():
             assert _leftovers(xml.parent) == []
         finally:
             pm.close_all()
+
+
+def test_extract_archive_prune_runs_before_replace(tmp_path):
+    import io, zipfile
+    from src.core import source_delta
+    from src.core.archives import extract_archive
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as zf:
+        zf.writestr('Configuration.xml', '<x/>')
+        zf.writestr('Ext/ParentConfigurations/Поставка.cf', 'cf')
+    buf.seek(0)
+    dest = tmp_path / 'p' / 'sources' / 'main' / 'xml'
+    dest.parent.mkdir(parents=True)
+    extract_archive(buf, 'dump.zip', dest, allowed_root=tmp_path / 'p', prune=source_delta.prune_unused)
+    assert (dest / 'Configuration.xml').exists() and not (dest / 'Ext' / 'ParentConfigurations').exists()
