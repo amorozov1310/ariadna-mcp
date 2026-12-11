@@ -101,7 +101,7 @@ LOG_DIR="$DUMP_DIR/logs"
 mkdir -p "$LOG_DIR" || exit 3
 RUN_LOG="$LOG_DIR/update_$(date +%Y%m%d_%H%M%S).log"
 
-c_cyan='' c_green='' c_red='' c_yellow='' c_dim='' c_bold='' c_off=''
+c_acc='' c_green='' c_red='' c_yellow='' c_dim='' c_white='' c_blink='' c_bold='' c_off=''
 log() {
     # Журнал — всегда; на экран — только в простом режиме (в режиме помощника экран рисуют шаги).
     if [ "${UI:-0}" = 1 ]; then printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$RUN_LOG"
@@ -141,26 +141,28 @@ fail() {
 # пользователю шаги: по ним рисует экран и установщик кабинета.
 
 niti_logo() {
-    # Временный логотип НИТИ — клубок и нить Ариадны. Меняется здесь и только здесь.
-    printf '%s\n' \
-        '    .-~~~-.' \
-        '   ( ((@)) )~~~~~~~~~~~~~~~~~~~~~  Н И Т И' \
-        "    '-~~~-'"
+    # Логотип НИТИ: «niti» строчными; над первой i — квадрат (база 1С), над второй — кружок
+    # (ИИ), между ними стежок из точек; «_» — курсор. Меняется здесь и только здесь.
+    # Без UTF-8 — [] и o.
+    local mark='[] . . . o'
+    [ "${UI_RICH:-0}" = 1 ] && mark='□ · · · ○'
+    printf '%s\n' "  $mark" '  niti_'
 }
 
 UI=0
 if [ "$PLAIN" = 0 ] && [ -z "${NITI_PLAIN:-}" ] && [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then UI=1; fi
-UI_TEXT='' UI_PID='' UI_START=0 UI_WIDTH=78
+UI_TEXT='' UI_PID='' UI_START=0 UI_WIDTH=78 UI_RICH=0
 if [ "$UI" = 1 ]; then
     cols="$(tput cols 2>/dev/null || echo 80)"
     [ "$((cols - 1))" -lt "$UI_WIDTH" ] && UI_WIDTH=$((cols - 1))
     case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
         *UTF-8*|*utf-8*|*UTF8*|*utf8*)
-            UI_FRAMES=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) UI_OK='✓' UI_BAD='✗' UI_DOT='•' UI_BOX=(╭ ╮ ╰ ╯ ─ │) ;;
+            UI_FRAMES=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) UI_OK='✓' UI_BAD='✗' UI_DOT='•' UI_BOX=(╭ ╮ ╰ ╯ ─ │) UI_RICH=1 ;;
         *)  UI_FRAMES=('|' '/' '-' '\') UI_OK='+' UI_BAD='x' UI_DOT='*' UI_BOX=('+' '+' '+' '+' '-' '|') ;;
     esac
-    c_cyan=$'\033[36m' c_green=$'\033[32m' c_red=$'\033[31m' c_yellow=$'\033[33m' c_dim=$'\033[90m'
-    c_bold=$'\033[1m' c_off=$'\033[0m'
+    # Стиль «Графит»: акцент — янтарь (33), успех — зелёный, ошибка — красный.
+    c_acc=$'\033[33m' c_green=$'\033[32m' c_red=$'\033[31m' c_yellow=$'\033[93m' c_dim=$'\033[90m'
+    c_white=$'\033[97m' c_blink=$'\033[5m' c_bold=$'\033[1m' c_off=$'\033[0m'
     # Терминал — дескриптор 3; обычный вывод и ошибки всех команд — в журнал.
     exec 3>&1
     exec >>"$RUN_LOG" 2>&1
@@ -202,11 +204,40 @@ ui_box() {  # ui_box ЦВЕТ_РАМКИ ЦВЕТ_ТЕКСТА СТРОКА… �
 
 ui_header() {
     [ "$UI" = 1 ] || return 0
+    # Рамка — графит, знаки логотипа и курсор — янтарь, точки стежка — тусклые, слово — белое;
+    # курсор «_» мигает (если терминал умеет).
     local -a lines=()
+    local inner=$((UI_WIDTH - 6)) rule='' line out ch i
     mapfile -t lines < <(niti_logo)
-    printf '\n' >&3
-    ui_box "$c_cyan" "$c_cyan$c_bold" "${lines[@]}" '' "    $1"
-    printf '\n' >&3
+    for ((i = 0; i < inner + 2; i++)); do rule="$rule${UI_BOX[4]}"; done
+    printf '\n  %s%s%s%s%s\n' "$c_dim" "${UI_BOX[0]}" "$rule" "${UI_BOX[1]}" "$c_off" >&3
+    for line in "${lines[@]}" '' "    $1"; do
+        line="$(ui_fit "$line" "$inner")" out=''
+        if [[ "$line" == *niti* ]]; then
+            for ((i = 0; i < ${#line}; i++)); do
+                ch="${line:i:1}"
+                case "$ch" in
+                    _) out="$out$c_acc$c_blink$ch$c_off" ;;
+                    ' ') out="$out " ;;
+                    *) out="$out$c_white$c_bold$ch$c_off" ;;
+                esac
+            done
+        elif [ "$line" = "${lines[0]}" ]; then
+            for ((i = 0; i < ${#line}; i++)); do
+                ch="${line:i:1}"
+                case "$ch" in
+                    '·'|.) out="$out$c_dim$ch$c_off" ;;
+                    ' ') out="$out " ;;
+                    *) out="$out$c_acc$c_bold$ch$c_off" ;;
+                esac
+            done
+        else
+            out="$c_white$line$c_off"
+        fi
+        printf '  %s%s%s %s%*s %s%s%s\n' "$c_dim" "${UI_BOX[5]}" "$c_off" "$out" $((inner - ${#line})) '' \
+            "$c_dim" "${UI_BOX[5]}" "$c_off" >&3
+    done
+    printf '  %s%s%s%s%s\n\n' "$c_dim" "${UI_BOX[2]}" "$rule" "${UI_BOX[3]}" "$c_off" >&3
 }
 
 ui_spin() {
@@ -214,7 +245,7 @@ ui_spin() {
     while :; do
         el=$((SECONDS - UI_START)) clock=''
         [ "$el" -ge 3 ] && clock="$(printf ' %d:%02d' $((el / 60)) $((el % 60)))"
-        printf '\r  %s%s%s %s%s%s%s  ' "$c_cyan" "${UI_FRAMES[$((i % ${#UI_FRAMES[@]}))]}" "$c_off" \
+        printf '\r  %s%s%s %s%s%s%s  ' "$c_acc" "${UI_FRAMES[$((i % ${#UI_FRAMES[@]}))]}" "$c_off" \
             "$(ui_fit "$UI_TEXT" $((UI_WIDTH - 10 - ${#clock})))" "$c_dim" "$clock" "$c_off" >&3
         i=$((i + 1))
         sleep 0.12

@@ -147,12 +147,14 @@ function Fail([int]$Code, [string]$Message, [string]$Hint) {
 # Строки журнала «[шаг] …», «[готово] …», «[внимание] …», «[ошибка] …» — понятные
 # пользователю шаги: по ним рисует экран и установщик кабинета, читая журнал робота.
 
-function Get-NitiLogo {
-    # Временный логотип НИТИ — клубок и нить Ариадны. Меняется здесь и только здесь.
+function Get-NitiLogo([bool]$Rich) {
+    # Логотип НИТИ: «niti» строчными; над первой i — квадрат (база 1С), над второй — кружок
+    # (ИИ), между ними стежок из точек; «_» — курсор. Меняется здесь и только здесь.
+    # Старое окно консоли (шрифт Lucida Console) не рисует □, поэтому там [] и o.
+    if ($Rich) { $mark = '□ · · · ○' } else { $mark = '[] · · · o' }
     return @(
-        '    .-~~~-.'
-        '   ( ((@)) )~~~~~~~~~~~~~~~~~~~~~  Н И Т И'
-        "    '-~~~-'"
+        "  $mark"
+        '  niti_'
     )
 }
 
@@ -171,7 +173,7 @@ if (Test-FancyConsole) {
         Lock = New-Object object; Stop = $true; Text = ''; Watch = $null
         Frames = $(if ($rich) { @('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏') } else { @('•∙∙', '∙•∙', '∙∙•', '∙•∙') })
         Ok = $(if ($rich) { '✓' } else { '√' }); Bad = $(if ($rich) { '✗' } else { '×' })
-        Box = $(if ($rich) { '╭╮╰╯─│' } else { '┌┐└┘─│' })
+        Box = $(if ($rich) { '╭╮╰╯─│' } else { '┌┐└┘─│' }); Rich = $rich
         Width = [Math]::Min([Console]::WindowWidth - 1, 78)
         Fg = [Console]::ForegroundColor; Encoding = [Console]::OutputEncoding
         Shell = $null; Handle = $null; Runspace = $null
@@ -224,10 +226,47 @@ function Write-UiBox([string[]]$Lines, [ConsoleColor]$Border, [ConsoleColor[]]$C
 function Show-UiHeader([string]$Subtitle) {
     if (-not $script:Ui) { return }
     Write-Host ''
-    $logo = @(Get-NitiLogo)
-    $colors = @($logo | ForEach-Object { [ConsoleColor]::Cyan })
-    Write-UiBox ($logo + @('', $Subtitle)) DarkCyan ($colors + @([ConsoleColor]::Gray, [ConsoleColor]::White))
+    # Рамка — графит (DarkGray), знаки логотипа и курсор — янтарь (DarkYellow), точки стежка —
+    # DarkGray, слово — White. Курсор «_» несколько раз мигает и остаётся.
+    $ui = $script:Ui
+    $b = $ui.Box
+    $inner = $ui.Width - 6
+    $logo = @(Get-NitiLogo $ui.Rich)
+    $rows = $logo + @('', $Subtitle)
+    $cursor = $null
+    Write-Host ('  ' + $b[0] + ([string]$b[4] * ($inner + 2)) + $b[1]) -ForegroundColor DarkGray
+    for ($r = 0; $r -lt $rows.Count; $r++) {
+        $text = Format-UiText $rows[$r] $inner
+        Write-Host ('  ' + $b[5] + ' ') -ForegroundColor DarkGray -NoNewline
+        if ($r -lt $logo.Count) {
+            $marks = $text.Contains([string][char]0xB7)
+            foreach ($ch in $text.ToCharArray()) {
+                if ($ch -eq '_') { $cursor = @([Console]::CursorLeft, [Console]::CursorTop) }
+                $color = if ($ch -eq [char]0xB7) { 'DarkGray' } elseif ($marks -or $ch -eq '_') { 'DarkYellow' } else { 'White' }
+                Write-Host $ch -ForegroundColor $color -NoNewline
+            }
+        } else {
+            Write-Host $text -ForegroundColor $(if ($r -eq $rows.Count - 1) { 'White' } else { 'Gray' }) -NoNewline
+        }
+        Write-Host ((' ' * ($inner - $text.Length)) + ' ' + $b[5]) -ForegroundColor DarkGray
+    }
+    Write-Host ('  ' + $b[2] + ([string]$b[4] * ($inner + 2)) + $b[3]) -ForegroundColor DarkGray
     Write-Host ''
+    if ($cursor) {
+        try {
+            $back = @([Console]::CursorLeft, [Console]::CursorTop)
+            [Console]::CursorVisible = $false
+            for ($k = 0; $k -lt 6; $k++) {
+                [Threading.Thread]::Sleep(170)
+                [Console]::SetCursorPosition($cursor[0], $cursor[1])
+                [Console]::ForegroundColor = 'DarkYellow'
+                [Console]::Write($(if ($k % 2) { '_' } else { ' ' }))
+                [Console]::SetCursorPosition($back[0], $back[1])
+            }
+        } catch { }
+        [Console]::ForegroundColor = $ui.Fg
+        try { [Console]::CursorVisible = $true } catch { }
+    }
 }
 
 function Stop-UiSpinner {
@@ -281,7 +320,7 @@ function Start-UiStep([string]$Text) {
                     $room = $ui.Width - 6 - $frame.Length - $clock.Length
                     $text = if ($ui.Text.Length -le $room) { $ui.Text } else { $ui.Text.Substring(0, [Math]::Max(1, $room - 1)) + '…' }
                     [Console]::Write("`r  ")
-                    [Console]::ForegroundColor = 'Cyan'; [Console]::Write($frame + ' ')
+                    [Console]::ForegroundColor = 'DarkYellow'; [Console]::Write($frame + ' ')
                     [Console]::ForegroundColor = $ui.Fg; [Console]::Write($text)
                     [Console]::ForegroundColor = 'DarkGray'; [Console]::Write($clock + '  ')
                     [Console]::ForegroundColor = $ui.Fg

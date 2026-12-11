@@ -358,10 +358,13 @@ def test_bash_robot_failure_has_one_clear_phrase(tmp_path):
 
 
 def test_robot_logo_is_one_replaceable_function():
-    """Логотип НИТИ — одна функция в каждом роботе: временный, заменяется в одном месте."""
+    """Логотип НИТИ — одна функция в каждом роботе: заменяется в одном месте."""
     from pathlib import Path
     root = Path(__file__).parent.parent / 'scripts'
     ps = (root / 'update_from_infobase.ps1').read_text(encoding='utf-8-sig')
     sh = (root / 'update_from_infobase.sh').read_text(encoding='utf-8')
     assert ps.count('function Get-NitiLogo') == 1 and sh.count('niti_logo() {') == 1
-    assert 'Н И Т И' in ps and 'Н И Т И' in sh
+    # «niti» с квадратом (база 1С) и кружком (ИИ); в старом окне консоли — [] и o.
+    for text in (ps, sh):
+        assert "'  niti_'" in text and '□ · · · ○' in text
+    assert '[] · · · o' in ps and '[] . . . o' in sh
