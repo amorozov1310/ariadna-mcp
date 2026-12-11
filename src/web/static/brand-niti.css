@@ -1,0 +1,36 @@
+/* Оформление niti «Графит» для Web UI на сервере SaaS (ARIADNA_BRAND=niti).
+   Подключается после style.css только при этой переменной окружения; локальный
+   запуск Ариадны её не задаёт и выглядит как раньше. Те же три блока, что в
+   style.css: светлая по умолчанию, системная тёмная, явный выбор тёмной. */
+:root {
+    --bg: #f6f7f9; --bg2: #ffffff; --bg3: #eceff2; --bg-inset: #f1f3f6;
+    --text: #16181b; --text2: #5a636e; --text3: #5a636e;
+    --border: #dde1e6; --border-strong: #c6ccd3;
+    --accent: #8a5a00; --accent-strong: #6e4800; --accent-soft: #fff6dd; --accent-fg: #ffffff;
+    --accent-2: #8a5a00; --accent-2-soft: #fff6dd;
+    --shadow-focus: 0 0 0 3px rgba(242, 179, 61, .35);
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+        --bg: #121417; --bg2: #1b1f24; --bg3: #24292f; --bg-inset: #161a1e;
+        --text: #e6edf3; --text2: #9aa4af; --text3: #8e98a3;
+        --border: #2a3038; --border-strong: #3a424c;
+        --accent: #f2b33d; --accent-strong: #f7c766; --accent-soft: rgba(242, 179, 61, .14); --accent-fg: #1a1200;
+        --accent-2: #f2b33d; --accent-2-soft: rgba(242, 179, 61, .14);
+        --success: #3fb950; --success-bg: rgba(63, 185, 80, .14);
+        --shadow-focus: 0 0 0 3px rgba(242, 179, 61, .30);
+    }
+}
+:root[data-theme="dark"] {
+    --bg: #121417; --bg2: #1b1f24; --bg3: #24292f; --bg-inset: #161a1e;
+    --text: #e6edf3; --text2: #9aa4af; --text3: #8e98a3;
+    --border: #2a3038; --border-strong: #3a424c;
+    --accent: #f2b33d; --accent-strong: #f7c766; --accent-soft: rgba(242, 179, 61, .14); --accent-fg: #1a1200;
+    --accent-2: #f2b33d; --accent-2-soft: rgba(242, 179, 61, .14);
+    --success: #3fb950; --success-bg: rgba(63, 185, 80, .14);
+    --shadow-focus: 0 0 0 3px rgba(242, 179, 61, .30);
+}
+.brand-home { display: inline-flex; align-items: center; gap: 6px; margin-right: 14px; padding: 4px 10px;
+    border: 1px solid var(--border); border-radius: var(--radius-pill); color: var(--text2);
+    text-decoration: none; font-size: var(--fs-sm); white-space: nowrap; }
+.brand-home:hover { color: var(--accent); border-color: var(--accent); }

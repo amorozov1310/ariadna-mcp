@@ -41,6 +41,10 @@ services:
       # Пределы загружаемого архива выгрузки (пусто — 1 млн файлов, 64 ГБ).
       - ARIADNA_ARCHIVE_MAX_FILES=${ARIADNA_ARCHIVE_MAX_FILES:-}
       - ARIADNA_ARCHIVE_MAX_BYTES=${ARIADNA_ARCHIVE_MAX_BYTES:-}
+      # Оформление Web UI на сервере SaaS: niti — палитра niti, адрес кабинета для «← Кабинет».
+      # Пусто — обычная Ариадна.
+      - ARIADNA_BRAND=${ARIADNA_BRAND:-}
+      - ARIADNA_BRAND_HOME=${ARIADNA_BRAND_HOME:-}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9878/health"]
       interval: 30s
