@@ -106,11 +106,15 @@ def test_niti_brand_only_by_environment(web, monkeypatch):  # noqa: F811
     manager, client, h = web
     page = client.get('/', headers=h['admin']).text
     assert 'brand-niti.css' not in page and 'brand-home' not in page           # локальный запуск — как раньше
+    assert 'favicon-niti.svg' not in page and "setAttribute('data-theme', 'dark')" not in page
     monkeypatch.setitem(templates.env.globals, 'brand', 'niti')
     monkeypatch.setitem(templates.env.globals, 'brand_home', 'https://my.example.test')
     page = client.get('/', headers=h['admin']).text
     assert 'brand-niti.css' in page and 'href="https://my.example.test" class="brand-home"' in page
+    assert 'favicon-niti.svg' in page and "setAttribute('data-theme', 'dark')" in page   # тёмная по умолчанию
+    assert '<small>niti</small>Ариадна' in page
     assert client.get('/static/brand-niti.css').status_code == 200
+    assert client.get('/static/favicon-niti.svg').status_code == 200
 
 
 def test_web_session_cannot_reindex_or_upload(web):  # noqa: F811

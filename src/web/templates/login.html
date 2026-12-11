@@ -12,7 +12,7 @@
     {% if error %}
     <div class="notice notice-warning" role="alert">
         <svg class="icon icon-sm" aria-hidden="true"><use href="/static/icons.svg?v={{ asset_v }}#alert"/></svg>
-        <div>{% if error == 'ticket' %}Ссылка для входа устарела или уже использована — откройте Ариадну из кабинета ещё раз.{% else %}Токен не подошёл — проверьте его или попросите новый у администратора.{% endif %}</div>
+        <div>{% if error == 'ticket' %}Ссылка для входа устарела или уже использована — откройте Ариадну из кабинета ещё раз.{% if brand_home %} <a href="{{ brand_home }}">Вернуться в кабинет</a>{% endif %}{% else %}Токен не подошёл — проверьте его или попросите новый у администратора.{% endif %}</div>
     </div>
     {% endif %}
     <form method="post" action="/login">
