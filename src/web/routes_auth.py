@@ -14,7 +14,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 
 from ..auth import ROLES, TokenStore, bearer
@@ -29,7 +29,7 @@ _NEW_COOKIE = 'ariadna_new_token'       # только что созданный
 _COOKIE_MAX_AGE = 30 * 24 * 3600
 
 # Текст лицензионного соглашения открыт и до входа: условия видны любому.
-_PUBLIC = re.compile(r'^/(health$|login$|logout$|license/agreement$|static/|favicon)')
+_PUBLIC = re.compile(r'^/(health$|login$|login/ticket$|logout$|license/agreement$|static/|favicon)')
 # Действия администратора: проекты, источники, их настройки, токены.
 # Обновление выгрузки существующего источника (…/sources/<id>/refresh — робот
 # выгрузки, docs/update.md) — не админское: проекты и источники не меняются.
@@ -310,6 +310,54 @@ def api_revoke_token(token_id: str):
     except ValueError as e:
         raise HTTPException(409, str(e)) from None
     return _token_json(info)
+
+
+@router.post('/api/admin/v1/tokens/{token_id}/web-login')
+async def api_web_login(request: Request, token_id: str):
+    """Одноразовая ссылка входа в Web UI для токена пользователя (src/web_sessions.py).
+    Для кабинета клиента: браузер переходят по ссылке и получает сессию этого токена —
+    с его привязкой к проектам. Только для токенов с ролью «пользователь»."""
+    store = tokens()
+    target = next((t for t in store.list() if t.id == token_id), None)
+    if target is None:
+        raise HTTPException(404, 'Токен не найден')
+    if target.role != 'user':
+        raise HTTPException(409, 'Вход по ссылке — только для токенов с ролью «пользователь»')
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    target_path = _safe_next(body.get('next', '/') if isinstance(body, dict) and isinstance(body.get('next'), str) else '/')
+    if not store.sessions.key_path.exists():
+        from .app import registry_writable
+        registry_writable()             # ключ создаёт только процесс-владелец data/ (ADR 0004)
+    try:
+        ticket = store.sessions.ticket(target.id)
+    except OSError as e:
+        raise HTTPException(503, f'Вход по ссылке недоступен: {e}') from None
+    from .. import web_sessions
+    return JSONResponse({'path': f'/login/ticket?t={quote(ticket)}&next={quote(target_path)}',
+                         'expires_in': web_sessions.TICKET_TTL},
+                        headers={'Cache-Control': 'no-store'})
+
+
+@router.get('/login/ticket')
+def login_ticket(request: Request, t: str = '', next_path: str = Query('/', alias='next')):
+    """Обменять одноразовый билет на сессию Web UI и открыть страницу."""
+    store = tokens()
+    token_id = store.sessions.redeem(t)
+    info = None
+    if token_id is not None:
+        info = next((x for x in store.list() if x.id == token_id), None)
+    if info is None or info.role != 'user':
+        return RedirectResponse('/login?error=ticket', status_code=303)
+    from .. import web_sessions
+    resp = RedirectResponse(_safe_next(next_path), status_code=303)
+    https = request.url.scheme == 'https' or request.headers.get('x-forwarded-proto') == 'https'
+    resp.set_cookie(COOKIE, store.sessions.session(info.id), max_age=web_sessions.SESSION_TTL,
+                    httponly=True, samesite='lax', secure=https)
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
 
 
 @router.post('/api/admin/tokens/{token_id}/revoke')

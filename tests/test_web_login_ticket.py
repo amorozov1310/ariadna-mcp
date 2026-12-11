@@ -1,0 +1,101 @@
+"""Вход в Web UI по одноразовой ссылке от кабинета (src/web_sessions.py)."""
+
+import pytest
+
+from src.web_sessions import WebSessions
+
+from test_project_scoped_tokens import HOST, web  # noqa: F401  (фикстура)
+
+
+def _token_id(client, admin, name):
+    items = client.get('/api/admin/v1/tokens', headers=admin).json()
+    items = items.get('tokens', items) if isinstance(items, dict) else items
+    return next(t['id'] for t in items if t['name'] == name)
+
+
+def _link(client, admin, token_id, next_path='/'):
+    r = client.post(f'/api/admin/v1/tokens/{token_id}/web-login', headers=admin, json={'next': next_path})
+    assert r.status_code == 200, r.text
+    assert r.headers['cache-control'] == 'no-store' and r.json()['expires_in'] == 60
+    return r.json()['path']
+
+
+def test_ticket_opens_scoped_session_once(web):  # noqa: F811
+    manager, client, h = web
+    tid = _token_id(client, h['admin'], 'Клиент')
+    path = _link(client, h['admin'], tid, '/projects/alpha')
+    client.cookies.clear()
+    r = client.get(path, follow_redirects=False)
+    assert r.status_code == 303 and r.headers['location'] == '/projects/alpha'
+    cookie = r.cookies.get('ariadna_token')
+    assert cookie and cookie.startswith('ws1.') and 'samesite=lax' in r.headers['set-cookie'].lower()
+    assert client.get('/projects/alpha', follow_redirects=False).status_code == 200
+    assert client.get('/projects/beta', follow_redirects=False).status_code == 404     # привязка токена
+    assert client.get('/admin/tokens', follow_redirects=False).status_code == 403
+    client.cookies.clear()
+    again = client.get(path, follow_redirects=False)                                   # билет одноразовый
+    assert again.headers['location'] == '/login?error=ticket'
+    assert 'устарела или уже использована' in client.get('/login?error=ticket').text
+
+
+def test_session_ends_with_token_revoke(web):  # noqa: F811
+    manager, client, h = web
+    tid = _token_id(client, h['admin'], 'Клиент')
+    path = _link(client, h['admin'], tid)
+    client.cookies.clear()
+    client.get(path, follow_redirects=False)
+    assert client.get('/projects/alpha', follow_redirects=False).status_code == 200
+    jar = dict(client.cookies)
+    assert client.post(f'/api/admin/v1/tokens/{tid}/revoke', headers=h['admin']).status_code == 200
+    client.cookies.clear()
+    for k, v in jar.items():
+        client.cookies.set(k, v)
+    assert client.get('/projects/alpha', follow_redirects=False).status_code == 303          # снова на вход
+
+
+def test_web_login_api_is_server_admin_only_and_user_tokens_only(web):  # noqa: F811
+    manager, client, h = web
+    tid = _token_id(client, h['admin'], 'Клиент')
+    admin_tid = _token_id(client, h['admin'], 'Админ')
+    for who in ('scoped_user', 'scoped_admin'):
+        r = client.post(f'/api/admin/v1/tokens/{tid}/web-login', headers=h[who], json={})
+        assert r.status_code == 403
+    assert client.post(f'/api/admin/v1/tokens/{admin_tid}/web-login', headers=h['admin'], json={}).status_code == 409
+    assert client.post('/api/admin/v1/tokens/nope/web-login', headers=h['admin'], json={}).status_code == 404
+    path = _link(client, h['admin'], tid, '//evil.test/x')
+    client.cookies.clear()
+    assert client.get(path, follow_redirects=False).headers['location'] == '/'               # чужой адрес — нет
+
+
+@pytest.mark.parametrize('bad', ['', 'x', 'a.b', 'ws1.' + 'a' * 40, 'a' * 600])
+def test_forged_tickets_and_sessions_are_rejected(tmp_path, bad):
+    ws = WebSessions(tmp_path)
+    good = ws.ticket('id1')
+    assert ws.redeem(bad) is None and ws.session_token_id(bad) is None
+    body, sig = good.split('.')
+    assert ws.redeem(body + '.' + sig[:-2] + 'AA') is None
+    other = WebSessions(tmp_path / 'other')
+    assert other.redeem(good) is None                                   # чужой ключ
+    assert ws.redeem(good) == 'id1' and ws.redeem(good) is None
+
+
+def test_ticket_and_session_expire(tmp_path):
+    now = [1_000_000.0]
+    ws = WebSessions(tmp_path, clock=lambda: now[0])
+    ticket, session = ws.ticket('id1'), ws.session('id1')
+    assert ws.session_token_id(session) == 'id1'
+    now[0] += 61
+    assert ws.redeem(ticket) is None
+    now[0] += 12 * 3600
+    assert ws.session_token_id(session) is None
+    assert ws.session_token_id(session.replace('ws1.', 'ws1.x')) is None
+
+
+def test_key_file_is_private(tmp_path):
+    ws = WebSessions(tmp_path)
+    assert not (tmp_path / '.web-session.key').exists()                 # ключа нет, пока нет ссылок
+    ws.ticket('id1')
+    import os
+    import sys
+    if sys.platform != 'win32':
+        assert oct(os.stat(tmp_path / '.web-session.key').st_mode & 0o777) == '0o600'

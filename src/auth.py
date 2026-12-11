@@ -234,6 +234,8 @@ class TokenStore:
         self._has_seen_file = False
         self._ever_enabled = False
         self.license = LicenseStore(data_dir)
+        from .web_sessions import WebSessions
+        self.sessions = WebSessions(data_dir)
 
     def initialize(self) -> None:
         """Проверить файл при старте процесса, до запуска серверов."""
@@ -416,6 +418,15 @@ class TokenStore:
     def verify(self, token: str | None) -> TokenInfo | None:
         if not token:
             return None
+        if token.startswith('ws1.'):
+            # Сессия Web UI после входа по одноразовой ссылке (src/web_sessions.py):
+            # действует, пока жив токен; last_used не пишется.
+            token_id = self.sessions.session_token_id(token)
+            if token_id is None:
+                return None
+            with self._lock:
+                self._reload()
+                return self._tokens.get(token_id)
         with self._lock:
             self._reload()
             info = self._by_hash.get(_hash(token.strip()))
