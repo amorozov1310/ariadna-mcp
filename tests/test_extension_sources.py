@@ -368,3 +368,88 @@ def test_robot_logo_is_one_replaceable_function():
     for text in (ps, sh):
         assert "'  niti_'" in text and '□ · · · ○' in text
     assert '[] · · · o' in ps and '[] . . . o' in sh
+
+
+_EXT_CONFIGURATION = '''<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">
+\t<Configuration uuid="00000000-0000-4000-8000-000000000001">
+\t\t<Properties>
+\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>
+\t\t\t<Name>{name}</Name>
+\t\t\t<Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Доработки отдела</v8:content></v8:item></Synonym>
+\t\t\t{purpose}
+\t\t\t<NamePrefix>Дор_</NamePrefix>
+\t\t</Properties>
+\t\t<ChildObjects/>
+\t</Configuration>
+</MetaDataObject>
+'''
+
+
+def _ext_zip_named(name: str, purpose: bool = True, nested: bool = False) -> bytes:
+    buf = io.BytesIO()
+    prefix = 'Выгрузка/' if nested else ''
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        for f in (FIXTURES / 'xml_ru_ext').rglob('*'):
+            if f.is_file():
+                z.write(f, prefix + f.relative_to(FIXTURES / 'xml_ru_ext').as_posix())
+        text = _EXT_CONFIGURATION.format(
+            name=name, purpose='<ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>'
+            if purpose else '')
+        z.writestr(prefix + 'Configuration.xml', text.encode('utf-8'))
+    return buf.getvalue()
+
+
+def test_refresh_and_manifest_find_source_regardless_of_case(web):  # noqa: F811
+    pm, client, _ = web
+    # добавлено вручную в другом регистре — робот обновляет своим именем
+    client.post('/api/projects/p1/sources/доработки_отдела/extension')
+    r = client.post('/api/projects/p1/sources/Доработки_Отдела/refresh', data={'wait': '1', 'timeout': '60'},
+                    files={'xml_archive': ('ext.zip', _ext_zip(), 'application/zip')})
+    assert r.status_code == 200 and r.json()['source_id'] == 'доработки_отдела', r.text
+    assert client.get('/api/projects/p1/sources/ДОРАБОТКИ_ОТДЕЛА/manifest').status_code == 200
+    assert client.post('/api/projects/p1/sources/нет/refresh').status_code == 404
+    assert len(pm.get_project('p1').sources) == 2
+
+
+def test_extension_from_archive_takes_name_from_configuration(web):  # noqa: F811
+    pm, client, _ = web
+    r = client.post('/api/projects/p1/extensions', data={'wait': '1', 'timeout': '60'},
+                    files={'xml_archive': ('ext.zip', _ext_zip_named('Доработки_Отдела'), 'application/zip')})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body['source_id'] == 'Доработки_Отдела' and body['name'] == 'Доработки_Отдела' and body['created'] is True
+    source = next(s for s in pm.get_project('p1').sources if s.id == 'Доработки_Отдела')
+    assert source.source_type == 'extension' and source.label == 'Доработки отдела'
+    by_id = {s['id']: s for s in client.get('/api/projects/p1/sources').json()['sources']}
+    assert by_id['Доработки_Отдела']['has_dump'] and by_id['Доработки_Отдела']['modules'] > 0
+    # повторно и созданное роботом в другом регистре — тот же источник, не новый
+    again = client.post('/api/projects/p1/extensions', data={'wait': '1', 'timeout': '60'},
+                        files={'xml_archive': ('ext.zip', _ext_zip_named('доработки_отдела'), 'application/zip')})
+    assert again.status_code == 200 and again.json()['created'] is False
+    assert again.json()['source_id'] == 'Доработки_Отдела' and len(pm.get_project('p1').sources) == 2
+
+
+def test_extension_from_archive_rejects_main_config_and_wrong_layout(web):  # noqa: F811
+    pm, client, _ = web
+    r = client.post('/api/projects/p1/extensions',
+                    files={'xml_archive': ('ext.zip', _ext_zip_named('Демо', purpose=False), 'application/zip')})
+    assert r.status_code == 400 and 'основная конфигурация' in r.json()['detail']
+    r = client.post('/api/projects/p1/extensions',
+                    files={'xml_archive': ('ext.zip', _ext_zip_named('Доп', nested=True), 'application/zip')})
+    assert r.status_code == 400 and 'Configuration.xml' in r.json()['detail']
+    r = client.post('/api/projects/p1/extensions', files={'xml_archive': ('ext.zip', b'not a zip', 'application/zip')})
+    assert r.status_code == 400
+    assert client.post('/api/projects/нет/extensions',
+                       files={'xml_archive': ('ext.zip', _ext_zip_named('Доп'), 'application/zip')}).status_code == 404
+    assert len(pm.get_project('p1').sources) == 1
+
+
+def test_extension_source_id_rule_matches_robot():
+    from src.web.routes_update import extension_source_id
+    assert extension_source_id('Доработки_Отдела') == 'Доработки_Отдела'
+    exact = 'Я' * 32                                    # ровно 64 байта
+    assert extension_source_id(exact) == exact
+    long = exact + 'a'
+    sid = extension_source_id(long)
+    assert sid != long and len(sid.encode('utf-8')) <= 64 and sid == 'Я' * 28 + '_' + sid[-6:]

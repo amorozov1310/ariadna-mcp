@@ -343,6 +343,24 @@ def _build_object(el, kind_en: str, kind_ru: str, full_name: str, lang: _Lang) -
     return obj
 
 
+def extension_identity(configuration_xml: bytes) -> tuple[str, str, bool]:
+    """(имя, синоним, это расширение) из текста Configuration.xml выгрузки.
+    Расширение отличает свойство ConfigurationExtensionPurpose — у основной конфигурации его нет.
+    ValueError — не Configuration.xml выгрузки Конфигуратора."""
+    try:
+        root = ET.fromstring(configuration_xml)
+    except ET.ParseError as e:
+        raise ValueError(f'Configuration.xml не читается: {e}') from None
+    conf = next(iter(root), None)
+    if conf is None or _local(conf.tag) != 'Configuration':
+        raise ValueError('В архиве не выгрузка конфигурации: в Configuration.xml нет <Configuration>')
+    props = _child(conf, 'Properties')
+    name = _text(props, 'Name')
+    if not name:
+        raise ValueError('В Configuration.xml не указано имя')
+    return name, _localized(_child(props, 'Synonym')), _child(props, 'ConfigurationExtensionPurpose') is not None
+
+
 def has_configuration(xml_root: str | Path) -> bool:
     """Есть ли в каталоге выгрузка с метаданными (Configuration.xml в корне)."""
     return (Path(xml_root) / 'Configuration.xml').is_file()
