@@ -112,12 +112,20 @@
 {% endmacro %}
 {# Меню сервера / пользователя: локально — значок, на сервере — имя и роль. #}
 {% macro account_items() %}
-{% if brand_home %}
-<a class="menu-item" href="{{ brand_home }}">← Кабинет niti</a>
+{% if auth_user %}
+{% set acc = auth_user.name|account %}
+<div class="menu-account" role="presentation">
+    <span class="account-avatar" aria-hidden="true">{{ acc.initial }}</span>
+    <span class="menu-account-text">
+        <span class="menu-account-who" title="{{ acc.who }}">{{ acc.who }}</span>
+        {% if acc.org %}<span class="menu-account-meta">Организация: {{ acc.org }}</span>{% endif %}
+        <span class="menu-account-meta">Роль: {{ auth_user.role|role }}</span>
+    </span>
+</div>
 <hr>
 {% endif %}
-{% if auth_user %}
-<div class="menu-note">{{ auth_user.name }} · {{ auth_user.role|role }}</div>
+{% if brand_home %}
+<a class="menu-item" href="{{ brand_home }}">{{ icon('arrow-left') }} Вернуться в кабинет niti</a>
 <hr>
 {% endif %}
 {% if can_admin and not (auth_user and auth_user.projects) %}
@@ -132,11 +140,18 @@
 <a class="menu-item" href="/logout">Выйти</a>
 {% endif %}
 {% endmacro %}
+{% macro cabinet_link() %}
+{# Вход из кабинета: путь назад в один клик на каждой странице — ссылкой в
+   стиле разделов шапки рядом с учётной записью (на узком экране — стрелка). #}
+{% if brand_home %}<a href="{{ brand_home }}" class="navlink brand-home" title="Вернуться в кабинет niti" aria-label="Вернуться в кабинет niti">{{ icon('arrow-left') }}<span class="brand-home-text">Кабинет</span></a>{% endif %}
+{% endmacro %}
 {% macro account_menu() %}
 <details class="menu account-menu">
     {% if auth_user %}
-    <summary class="menu-button" title="{{ auth_user.name }}">
-        <span class="account-name">{{ auth_user.name }}</span> {{ icon('chevron-down', 'icon icon-sm') }}
+    {% set acc = auth_user.name|account %}
+    <summary class="menu-button account-button" title="{{ acc.who }}{% if acc.org %} · {{ acc.org }}{% endif %}">
+        <span class="account-avatar" aria-hidden="true">{{ acc.initial }}</span>
+        <span class="account-name">{{ acc.who }}</span> {{ icon('chevron-down', 'icon icon-sm') }}
     </summary>
     {% else %}
     {# Шестерёнка со стрелкой — меню (доступ, лицензия, тема), а не переключатель темы. #}
@@ -149,8 +164,6 @@
 {% endmacro %}
 <a class="skip-link" href="#main">Перейти к содержимому</a>
 <header class="appbar">
-    {# Вход из кабинета: путь назад — на каждой странице, и в проекте тоже (на узком экране — одна стрелка). #}
-    {% if brand_home %}<a href="{{ brand_home }}" class="brand-home" title="Вернуться в кабинет niti" aria-label="Вернуться в кабинет niti">←<span class="brand-home-text"> Кабинет</span></a>{% endif %}
     <a href="/" class="brand" title="Ариадна — все проекты">
         {#
           Размеры и цвета заданы атрибутами, а не только через CSS: если
@@ -230,6 +243,7 @@
             </label>
         </form>
         {% endif %}
+        {{ cabinet_link() }}
         <span class="desktop-only">{{ account_menu() }}</span>
         <details class="menu mobile-menu">
             <summary class="menu-button menu-button-icon" title="Меню" aria-label="Меню">{{ icon('menu') }}</summary>
@@ -248,6 +262,7 @@
             {{ icon('folder') }} Проекты</a>
     </nav>
     <div class="appbar-right">
+        {{ cabinet_link() }}
         {{ account_menu() }}
     </div>
     {% endif %}

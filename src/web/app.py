@@ -215,6 +215,26 @@ def _dt(value) -> str:
 
 ROLE_NAMES = {'admin': 'администратор', 'user': 'участник'}
 
+# Токен, выданный кабинетом для входа по ссылке, называется
+# «Web UI: <e-mail> (<организация>)» — это техническое имя в списке токенов.
+# В шапке показываем человека: имя без префикса, организацию отдельно.
+_ACCOUNT_PREFIX = re.compile(r'^\s*web\s*ui\s*[:—–-]\s*', re.IGNORECASE)
+_ACCOUNT_ORG = re.compile(r'^(?P<who>.*\S)\s*\((?P<org>[^()]+)\)\s*$')
+
+
+def _account(name) -> dict:
+    """Имя токена → {'who', 'org', 'initial'} для меню учётной записи.
+    Хранимое имя и API не меняются — только представление."""
+    raw = str(name or '').strip()
+    who, org = _ACCOUNT_PREFIX.sub('', raw).strip() or raw, ''
+    m = _ACCOUNT_ORG.match(who)
+    if m:
+        who, org = m.group('who').strip(), m.group('org').strip()
+    initial = next((ch for ch in who if ch.isalnum()), '?').upper()
+    return {'who': who, 'org': org, 'initial': initial}
+
+
+templates.env.filters['account'] = _account
 templates.env.filters['plural'] = _plural
 templates.env.filters['dt'] = _dt
 templates.env.filters['role'] = lambda r: ROLE_NAMES.get(r, r)

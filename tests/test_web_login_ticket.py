@@ -110,11 +110,13 @@ def test_niti_brand_only_by_environment(web, monkeypatch):  # noqa: F811
     monkeypatch.setitem(templates.env.globals, 'brand', 'niti')
     monkeypatch.setitem(templates.env.globals, 'brand_home', 'https://my.example.test')
     page = client.get('/', headers=h['admin']).text
-    assert 'brand-niti.css' in page and 'href="https://my.example.test" class="brand-home"' in page
+    assert 'brand-niti.css' in page and 'href="https://my.example.test" class="navlink brand-home"' in page
     assert 'favicon-niti.svg' in page and "setAttribute('data-theme', 'dark')" in page   # тёмная по умолчанию
-    # и внутри проекта — быстрый возврат в кабинет прямо в шапке, не только в меню
+    # и внутри проекта — быстрый возврат в кабинет прямо в шапке (справа, у учётной
+    # записи, в стиле разделов), не отдельной рамкой перед логотипом
+    assert page.index('class="brand"') < page.index('class="navlink brand-home"')
     project_page = client.get('/projects/alpha', headers=h['admin']).text
-    assert 'href="https://my.example.test" class="brand-home"' in project_page
+    assert 'href="https://my.example.test" class="navlink brand-home"' in project_page
     assert '<small>niti</small>Ариадна' in page
     assert client.get('/static/brand-niti.css').status_code == 200
     assert client.get('/static/favicon-niti.svg').status_code == 200
@@ -137,3 +139,24 @@ def test_status_reports_index_bytes(web):  # noqa: F811
     manager, client, h = web
     body = client.get('/api/projects/alpha/status', headers=h['admin']).json()
     assert isinstance(body['index_bytes'], int) and body['index_bytes'] >= 0
+
+
+def test_account_menu_shows_person_not_token_name(web, monkeypatch):  # noqa: F811
+    """Имя токена от кабинета «Web UI: <e-mail> (<организация>)» в шапке
+    показывается по-человечески: инициал, e-mail, организация и роль."""
+    from src.auth import TokenStore
+    from src.web.app import _account, templates
+    manager, client, h = web
+    _, token = TokenStore(manager.data_dir).create('Web UI: user@example.test (demo-org)', 'user', ['alpha'])
+    monkeypatch.setitem(templates.env.globals, 'brand_home', 'https://my.example.test')
+    page = client.get('/projects/alpha', headers={'Authorization': f'Bearer {token}'}).text
+    header = page[page.index('<header'):page.index('</header>')]
+    assert 'Web UI' not in header
+    assert '<span class="account-avatar" aria-hidden="true">U</span>' in header
+    assert '<span class="account-name">user@example.test</span>' in header
+    assert 'Организация: demo-org' in header and 'Роль: участник' in header
+    assert 'Вернуться в кабинет niti' in header
+    assert _account('Web UI: a@b.test') == {'who': 'a@b.test', 'org': '', 'initial': 'A'}
+    assert _account('Клиент') == {'who': 'Клиент', 'org': '', 'initial': 'К'}
+    assert _account('web ui — Иван (ООО «Пример»)')['org'] == 'ООО «Пример»'
+    assert _account('')['initial'] == '?'

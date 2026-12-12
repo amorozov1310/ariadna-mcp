@@ -65,11 +65,7 @@
 .switcher > summary:hover, .menu > summary:hover { background: var(--niti-hover); }
 .appsearch-field input { color: var(--niti-bar-ink); }
 .switcher-menu a[aria-current="true"], .menu-list .navlink[aria-current="page"] { background: var(--niti-active); color: var(--niti-active-ink); }
-.brand-home { display: inline-flex; align-items: center; gap: 6px; margin-right: 6px; padding: 4px 10px;
-    border: 1px solid var(--border-strong); border-radius: var(--radius); color: var(--niti-bar-muted);
-    text-decoration: none; font-size: var(--fs-sm); white-space: nowrap; }
-.brand-home:hover { color: var(--niti-bar-ink); background: var(--niti-hover); text-decoration: none; }
-@media (max-width: 720px) { .brand-home-text { display: none; } .brand-home { padding: 4px 8px; } }
+.account-avatar { background: var(--niti-amber); color: var(--niti-amber-ink); }
 
 /* ---------- кнопки: янтарь с тёмной надписью в обеих темах, как в кабинете */
 .btn { border-radius: var(--radius); font-weight: 600; }

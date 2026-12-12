@@ -226,6 +226,21 @@ a:hover { text-decoration: underline; }
 .menu-button:hover, .menu[open] > .menu-button { background: var(--bg); color: var(--text); border-color: var(--border-strong); }
 .menu-button-icon { width: 34px; padding: 0; justify-content: center; }
 .account-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+/* Учётная запись: кружок с инициалом и имя/e-mail, как принято. */
+.account-button { padding-left: 5px; gap: var(--space-2); }
+.account-avatar {
+    display: inline-flex; align-items: center; justify-content: center; flex: none;
+    width: 24px; height: 24px; border-radius: 50%;
+    background: var(--accent-soft); color: var(--accent-strong);
+    font-size: 12px; font-weight: 600; line-height: 1;
+}
+.menu-account { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-2) var(--space-3); }
+.menu-account .account-avatar { width: 32px; height: 32px; font-size: 14px; }
+.menu-account-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.menu-account-who { color: var(--text); font-weight: 500; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-account-meta { color: var(--text2); font-size: var(--fs-sm); }
+/* Возврат в кабинет (вход по ссылке из кабинета): ссылка в стиле разделов. */
+.brand-home { flex: none; }
 .menu-list {
     position: absolute; top: calc(100% + 6px); left: 0; min-width: 220px; z-index: 30;
     display: flex; flex-direction: column;
@@ -279,22 +294,28 @@ main:focus { outline: none; }
     border: 0; background: none; outline: none; width: 100%;
     font-family: var(--font); font-size: var(--fs-base); color: var(--text);
 }
+/* Учётная запись — кружком с инициалом (имя — в подсказке и в меню), кабинет —
+   стрелкой: иначе на средней ширине правая часть наезжает на разделы. */
+@media (max-width: 1500px) {
+    .account-button .account-name, .brand-home-text { display: none; }
+}
 /* Средняя ширина: разделы без значков, поле поиска уже — шапка в одну строку. */
-@media (max-width: 1240px) {
+@media (max-width: 1400px) {
     .project-nav > .navlink > .icon { display: none; }
     .appsearch-field { width: 170px; }
 }
 
 /* Узкий экран: разделы и меню сервера — в «☰», шапка в одну строку.
-   Порог по ширине пяти разделов с названиями 1С («Проверка вызовов»). */
-@media (max-width: 1024px) {
+   Порог по ширине пяти разделов с названиями 1С («Проверка вызовов») вместе
+   с поиском и учётной записью справа. */
+@media (max-width: 1200px) {
     .appbar { gap: var(--space-2); padding: 0 var(--space-3); }
     .project-nav, .desktop-only { display: none; }
     .mobile-menu { display: block; }
-    .brand-text { display: none; }
     .switcher > summary { max-width: 46vw; }
     .appsearch-field { width: 200px; }
 }
+@media (max-width: 1024px) { .brand-text { display: none; } }
 @media (max-width: 560px) { .appsearch-field { width: 130px; } }
 @media (max-width: 480px) { .appsearch { display: none; } }
 
