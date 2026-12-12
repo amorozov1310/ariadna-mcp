@@ -112,6 +112,9 @@ def test_niti_brand_only_by_environment(web, monkeypatch):  # noqa: F811
     page = client.get('/', headers=h['admin']).text
     assert 'brand-niti.css' in page and 'href="https://my.example.test" class="brand-home"' in page
     assert 'favicon-niti.svg' in page and "setAttribute('data-theme', 'dark')" in page   # тёмная по умолчанию
+    # и внутри проекта — быстрый возврат в кабинет прямо в шапке, не только в меню
+    project_page = client.get('/projects/alpha', headers=h['admin']).text
+    assert 'href="https://my.example.test" class="brand-home"' in project_page
     assert '<small>niti</small>Ариадна' in page
     assert client.get('/static/brand-niti.css').status_code == 200
     assert client.get('/static/favicon-niti.svg').status_code == 200

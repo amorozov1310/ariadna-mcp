@@ -69,6 +69,7 @@
     border: 1px solid var(--border-strong); border-radius: var(--radius); color: var(--niti-bar-muted);
     text-decoration: none; font-size: var(--fs-sm); white-space: nowrap; }
 .brand-home:hover { color: var(--niti-bar-ink); background: var(--niti-hover); text-decoration: none; }
+@media (max-width: 720px) { .brand-home-text { display: none; } .brand-home { padding: 4px 8px; } }
 
 /* ---------- кнопки: янтарь с тёмной надписью в обеих темах, как в кабинете */
 .btn { border-radius: var(--radius); font-weight: 600; }

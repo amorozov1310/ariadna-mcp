@@ -149,7 +149,8 @@
 {% endmacro %}
 <a class="skip-link" href="#main">Перейти к содержимому</a>
 <header class="appbar">
-    {% if brand_home and not (project is defined and project) %}<a href="{{ brand_home }}" class="brand-home" title="Вернуться в кабинет niti">← Кабинет</a>{% endif %}
+    {# Вход из кабинета: путь назад — на каждой странице, и в проекте тоже (на узком экране — одна стрелка). #}
+    {% if brand_home %}<a href="{{ brand_home }}" class="brand-home" title="Вернуться в кабинет niti" aria-label="Вернуться в кабинет niti">←<span class="brand-home-text"> Кабинет</span></a>{% endif %}
     <a href="/" class="brand" title="Ариадна — все проекты">
         {#
           Размеры и цвета заданы атрибутами, а не только через CSS: если

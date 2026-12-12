@@ -102,6 +102,39 @@ def _spool(fileobj: BinaryIO, directory: Path) -> Path:
     return Path(tmp)
 
 
+def read_root_file(fileobj: BinaryIO, filename: str, name: str, max_bytes: int = 4 * 1024**2) -> bytes | None:
+    """Файл name из корня архива (.zip или .tar.gz) без распаковки остального; None — его нет.
+    Позиция fileobj возвращается в начало: архив дальше читает extract_archive."""
+    fileobj.seek(0)
+    try:
+        lower = filename.lower()
+        if lower.endswith('.zip') or (not lower.endswith(('.tar.gz', '.tgz')) and zipfile.is_zipfile(fileobj)):
+            fileobj.seek(0)
+            with zipfile.ZipFile(fileobj) as zf:
+                info = next((i for i in zf.infolist() if i.filename.lstrip('./') == name), None)
+                if info is None:
+                    return None
+                if info.file_size > max_bytes:
+                    raise UnsafeArchiveError(f'{name} в архиве слишком большой')
+                return zf.read(info)
+        fileobj.seek(0)
+        try:
+            tf = tarfile.open(fileobj=fileobj, mode='r:*')
+        except tarfile.TarError as e:
+            raise UnsafeArchiveError(f'Архив не распознан как zip или tar.gz: {e}') from e
+        with tf:
+            for member in tf:
+                if member.isfile() and member.name.lstrip('./') == name:
+                    if member.size > max_bytes:
+                        raise UnsafeArchiveError(f'{name} в архиве слишком большой')
+                    return tf.extractfile(member).read()
+            return None
+    except zipfile.BadZipFile as e:
+        raise UnsafeArchiveError(f'Архив повреждён: {e}') from e
+    finally:
+        fileobj.seek(0)
+
+
 def extract_archive(fileobj: BinaryIO, filename: str, dest: Path,
                     allowed_root: Path | None = None, prune=None) -> None:
     """Проверить и распаковать архив в dest, заменив его содержимое целиком.

@@ -10,7 +10,9 @@ scripts/update_from_infobase.ps1) — одним запросом: при нео
 """
 
 import asyncio
+import hashlib
 import json
+import logging
 import os
 import time
 
@@ -18,6 +20,8 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from ..core.archives import read_root_file
+from ..core.xml_metadata import extension_identity
 from ..core.project_manager import (ReindexInProgressError, RegistryWriteBlocked,
                                      REGISTRY_WRITE_BLOCKED_TEXT)
 from ..core.source_delta import (SOURCE_BUSY_TEXT, DeltaBusy, DeltaConflict,
@@ -25,6 +29,7 @@ from ..core.source_delta import (SOURCE_BUSY_TEXT, DeltaBusy, DeltaConflict,
 from .app import get_pm, project_read_lease, registry_writable
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 _POLL_SEC = 2.0
 _MAX_MANIFEST_TEXT = int(os.environ.get('ARIADNA_DELTA_MAX_MANIFEST', str(16 * 1024**2)))
@@ -98,6 +103,19 @@ async def _reindex_source(pm, project_id: str, source_id: str, wait: str,
     return JSONResponse(body)
 
 
+def _canonical_source_id(project, source_id: str, project_id: str, strict: bool = True) -> str:
+    """ID источника так, как он записан в проекте. Создание источника сравнивает имена без учёта
+    регистра (casefold), значит и обновление — так же: иначе «доработки_отдела», добавленное вручную,
+    робот с «Доработки_Отдела» не обновит (404), а новый источник с тем же именем не создать."""
+    found = next((s for s in project.sources if s.id == source_id), None) \
+        or next((s for s in project.sources if s.id.casefold() == source_id.casefold()), None)
+    if found is None:
+        if not strict:
+            return source_id        # решает ядро (свой KeyError → 404)
+        raise HTTPException(404, f"Источник «{source_id}» не найден в проекте «{project_id}»")
+    return found.id
+
+
 @router.post("/api/projects/{project_id}/sources/{source_id}/refresh",
              dependencies=[Depends(registry_writable)])
 async def refresh_source(
@@ -113,8 +131,7 @@ async def refresh_source(
         project = pm.get_project(project_id)
     except KeyError:
         raise HTTPException(404, f"Проект «{project_id}» не найден")
-    if not any(s.id == source_id for s in project.sources):
-        raise HTTPException(404, f"Источник «{source_id}» не найден в проекте «{project_id}»")
+    source_id = _canonical_source_id(project, source_id, project_id)
     started = time.monotonic()
     deadline = started + max(1, timeout)
     if xml_archive is not None and xml_archive.filename:
@@ -144,8 +161,13 @@ async def refresh_source(
             dependencies=[Depends(project_read_lease)])
 async def source_manifest(project_id: str, source_id: str):
     """Версия и хеши файлов выгрузки; вычисление не запускает переиндексацию."""
+    pm = get_pm()
     try:
-        return await run_in_threadpool(get_pm().source_file_manifest, project_id, source_id)
+        source_id = _canonical_source_id(pm.get_project(project_id), source_id, project_id, strict=False)
+    except KeyError:
+        raise HTTPException(404, f"Проект «{project_id}» не найден") from None
+    try:
+        return await run_in_threadpool(pm.source_file_manifest, project_id, source_id)
     except KeyError as e:
         raise HTTPException(404, str(e)) from e
     except ReindexInProgressError as e:
@@ -189,8 +211,7 @@ async def refresh_source_delta(request: Request, project_id: str, source_id: str
         project = pm.get_project(project_id)
     except KeyError:
         raise HTTPException(404, f"Проект «{project_id}» не найден") from None
-    if not any(s.id == source_id for s in project.sources):
-        raise HTTPException(404, f"Источник «{source_id}» не найден в проекте «{project_id}»")
+    source_id = _canonical_source_id(project, source_id, project_id)
     started = time.monotonic()
     deadline = started + max(1, timeout)
     if str(form.get('wait', '1')) not in ('0', 'false', 'no', '') and not await _wait_idle(pm, project_id, deadline):
@@ -233,6 +254,48 @@ _MAX_EXTENSION_SOURCES = int(os.environ.get('ARIADNA_MAX_EXTENSION_SOURCES', '50
 _MAX_LABEL = 200
 
 
+def extension_source_id(name: str) -> str:
+    """Источник для расширения по его имени — то же правило, что у робота (Get-SourceId в
+    scripts/update_from_infobase.ps1): само имя, если влезает в 64 байта UTF-8; иначе начало имени
+    до 57 байт + «_» + 6 знаков SHA-256 полного имени."""
+    if len(name.encode('utf-8')) <= 64:
+        return name
+    prefix = ''
+    for c in name:
+        if len((prefix + c).encode('utf-8')) > 57:
+            break
+        prefix += c
+    return f"{prefix}_{hashlib.sha256(name.encode('utf-8')).hexdigest()[:6]}"
+
+
+async def _ensure_extension(pm, project, source_id: str, label: str) -> tuple[str, bool]:
+    """(id источника как записан в проекте, создан ли сейчас). Имя сравнивается без учёта регистра.
+    Источник с тем же именем, но основная конфигурация — 409."""
+    def existing(p):
+        found = next((s for s in p.sources if s.id.casefold() == source_id.casefold()), None)
+        if found is not None and (found.source_type or 'main') != 'extension':
+            raise HTTPException(409, f"Источник «{found.id}» есть, но это не расширение")
+        return found
+
+    found = existing(project)
+    if found is not None:
+        return found.id, False
+    if sum(1 for s in project.sources if s.source_type == 'extension') >= _MAX_EXTENSION_SOURCES:
+        raise HTTPException(409, f'В проекте уже {_MAX_EXTENSION_SOURCES} расширений — предел')
+    text = ' '.join((label or '').split())[:_MAX_LABEL] or source_id
+    try:
+        source = await run_in_threadpool(pm.add_source, project.id, source_id, text, source_type='extension')
+    except (RegistryWriteBlocked, TimeoutError) as e:
+        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
+    except (ValueError, KeyError) as e:
+        # Параллельный запуск успел создать тот же источник — это не ошибка.
+        found = existing(pm.get_project(project.id))
+        if found is not None:
+            return found.id, False
+        raise HTTPException(400, str(e)) from e
+    return source.id, True
+
+
 @router.post('/api/projects/{project_id}/sources/{source_id}/extension',
              dependencies=[Depends(registry_writable)])
 async def ensure_extension_source(project_id: str, source_id: str, label: str = Form('')):
@@ -245,32 +308,56 @@ async def ensure_extension_source(project_id: str, source_id: str, label: str = 
         project = pm.get_project(project_id)
     except KeyError:
         raise HTTPException(404, f"Проект «{project_id}» не найден") from None
+    sid, created = await _ensure_extension(pm, project, source_id, label)
+    return JSONResponse({'project_id': project.id, 'source_id': sid, 'created': created},
+                        status_code=201 if created else 200)
 
-    def existing_response(p):
-        found = next((s for s in p.sources if s.id.casefold() == source_id.casefold()), None)
-        if found is None:
-            return None
-        if (found.source_type or 'main') != 'extension':
-            raise HTTPException(409, f"Источник «{found.id}» есть, но это не расширение")
-        return JSONResponse({'project_id': p.id, 'source_id': found.id, 'created': False})
 
-    response = existing_response(project)
-    if response is not None:
-        return response
-    if sum(1 for s in project.sources if s.source_type == 'extension') >= _MAX_EXTENSION_SOURCES:
-        raise HTTPException(409, f'В проекте уже {_MAX_EXTENSION_SOURCES} расширений — предел')
-    text = ' '.join((label or '').split())[:_MAX_LABEL] or source_id
+@router.post('/api/projects/{project_id}/extensions', dependencies=[Depends(registry_writable)])
+async def add_extension_from_archive(
+    project_id: str,
+    xml_archive: UploadFile = File(...),
+    wait: str = Form('0'),
+    timeout: int = Form(3600),
+):
+    """Расширение одним архивом выгрузки: имя берётся из Configuration.xml архива, источник —
+    по правилу робота (extension_source_id); нет такого — создаётся, есть — выгрузка заменяется.
+    Дальше — как refresh. Ответ дополнен полями name и created."""
+    pm = get_pm()
     try:
-        source = await run_in_threadpool(pm.add_source, project.id, source_id, text, source_type='extension')
-    except (RegistryWriteBlocked, TimeoutError) as e:
-        raise HTTPException(409, REGISTRY_WRITE_BLOCKED_TEXT) from e
-    except (ValueError, KeyError) as e:
-        # Параллельный запуск успел создать тот же источник — это не ошибка.
-        response = existing_response(pm.get_project(project.id))
-        if response is not None:
-            return response
+        project = pm.get_project(project_id)
+    except KeyError:
+        raise HTTPException(404, f"Проект «{project_id}» не найден") from None
+    try:
+        raw = await run_in_threadpool(read_root_file, xml_archive.file, xml_archive.filename or '',
+                                      'Configuration.xml')
+    except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    return JSONResponse({'project_id': project.id, 'source_id': source.id, 'created': True}, status_code=201)
+    if raw is None:
+        raise HTTPException(400, 'В корне архива нет Configuration.xml: выгрузите расширение в файлы '
+                                 'и упакуйте содержимое папки выгрузки, а не саму папку')
+    try:
+        name, synonym, is_extension = extension_identity(raw)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if not is_extension:
+        raise HTTPException(400, f'«{name}» — основная конфигурация, а не расширение')
+    sid, created = await _ensure_extension(pm, project, extension_source_id(name), synonym or name)
+    try:
+        response = await refresh_source(project.id, sid, xml_archive, wait, timeout)
+    except HTTPException:
+        if created:     # архив не принят — пустой источник, созданный этим вызовом, не оставлять
+            try:
+                await run_in_threadpool(pm.remove_source, project.id, sid)
+            except Exception:
+                logger.exception('Не удалось убрать источник %s после неудачной загрузки', sid)
+        raise
+    try:
+        body = json.loads(response.body)
+    except ValueError:
+        return response
+    body.update({'source_id': sid, 'name': name, 'created': created})
+    return JSONResponse(body, status_code=response.status_code)
 
 
 @router.get('/api/projects/{project_id}/sources', dependencies=[Depends(project_read_lease)])
