@@ -141,6 +141,16 @@ def test_status_reports_index_bytes(web):  # noqa: F811
     assert isinstance(body['index_bytes'], int) and body['index_bytes'] >= 0
 
 
+def test_status_reports_compatibility_mode(web, monkeypatch):  # noqa: F811
+    """Кабинет выбирает сборку расширения помощника по режиму совместимости базы."""
+    manager, client, h = web
+    monkeypatch.setattr(manager, 'platform_mode_known', lambda pid: False)
+    assert client.get('/api/projects/alpha/status', headers=h['admin']).json()['compatibility_mode'] == ''
+    monkeypatch.setattr(manager, 'platform_mode_known', lambda pid: True)
+    monkeypatch.setattr(manager, 'platform_mode', lambda pid: 'Version8_3_24')
+    assert client.get('/api/projects/alpha/status', headers=h['admin']).json()['compatibility_mode'] == 'Version8_3_24'
+
+
 def test_account_menu_shows_person_not_token_name(web, monkeypatch):  # noqa: F811
     """Имя токена от кабинета «Web UI: <e-mail> (<организация>)» в шапке
     показывается по-человечески: инициал, e-mail, организация и роль."""

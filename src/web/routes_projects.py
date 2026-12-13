@@ -302,7 +302,20 @@ async def project_status(project_id: str):
         "pending_reindex": pm.pending_reindex(project_id),
         # Размер файла индекса (с журналом WAL) — для лимитов тарифа в кабинете SaaS.
         "index_bytes": _index_bytes(pm, project_id),
+        # Режим совместимости основной конфигурации (Version8_3_24, DontUse; '' — неизвестен):
+        # кабинет выбирает по нему сборку расширения помощника.
+        "compatibility_mode": _compatibility_mode(pm, project_id),
     })
+
+
+def _compatibility_mode(pm, project_id: str) -> str:
+    try:
+        return pm.platform_mode(project_id) if pm.platform_mode_known(project_id) else ''
+    except PROJECT_GONE:
+        raise
+    except Exception:
+        logger.exception("Не удалось прочитать режим совместимости %s", project_id)
+        return ''
 
 
 def _index_bytes(pm, project_id: str) -> int:
