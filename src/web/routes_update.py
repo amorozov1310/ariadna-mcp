@@ -360,6 +360,35 @@ async def add_extension_from_archive(
     return JSONResponse(body, status_code=response.status_code)
 
 
+@router.post('/api/projects/{project_id}/extensions/prune', dependencies=[Depends(registry_writable)])
+async def prune_extensions(project_id: str, keep: str = Form('')):
+    """Убрать расширения, которых больше нет в базе. keep — идентификаторы источников-расширений
+    через запятую: все расширения базы из выгрузки «все расширения» (активные и нет). Остальные
+    источники-расширения проекта удаляются; основная конфигурация не трогается никогда.
+    Пустой список при имеющихся расширениях — 409: так выглядит сбой выгрузки, а не удаление всех."""
+    pm = get_pm()
+    try:
+        project = pm.get_project(project_id)
+    except KeyError:
+        raise HTTPException(404, f"Проект «{project_id}» не найден") from None
+    wanted = {part.strip() for part in keep.split(',') if part.strip()}
+    extensions = [s for s in project.sources if (s.source_type or 'main') == 'extension']
+    gone = [s for s in extensions if s.id not in wanted]
+    if extensions and not wanted:
+        raise HTTPException(409, 'Список расширений базы пуст — удаление пропущено: похоже на сбой выгрузки')
+    removed = []
+    for source in gone:
+        try:
+            await run_in_threadpool(pm.remove_source, project.id, source.id)
+        except ReindexInProgressError as e:
+            raise HTTPException(409, str(e)) from e
+        except KeyError:
+            continue
+        removed.append({'id': source.id, 'label': source.label})
+        logger.info('Проект %s: удалено расширение %s — его больше нет в базе', project.id, source.id)
+    return JSONResponse({'project_id': project.id, 'removed': removed})
+
+
 @router.get('/api/projects/{project_id}/sources', dependencies=[Depends(project_read_lease)])
 async def project_sources(project_id: str):
     """Части проекта (основная конфигурация, расширения): тип, когда индексировалась,

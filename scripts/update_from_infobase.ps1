@@ -521,10 +521,21 @@ if (-not $SkipDump) {
     foreach ($item in $Items) { Invoke-Dump $item }
     if ($AutoExtensions) { Invoke-DumpAllExtensions }
 }
+function Get-ExtensionName([string]$Dir) {
+    # Имя конфигурации расширения из его Configuration.xml (до списка объектов) или пусто.
+    $text = Get-Content -LiteralPath (Join-Path $Dir 'Configuration.xml') -Raw -Encoding UTF8
+    $props = ($text -split '<ChildObjects>', 2)[0]
+    if ($props -match '<Name>([^<]*)</Name>') { return $Matches[1].Trim() }
+    return ''
+}
+
 if ($AutoExtensions -and (Test-Path $AllExtDir)) {
     foreach ($dir in (Get-ChildItem -LiteralPath $AllExtDir -Directory | Sort-Object Name)) {
         if (-not (Test-Path (Join-Path $dir.FullName 'Configuration.xml'))) { continue }
         if ($ExcludeExtensions -contains $dir.Name) { Write-Log "Расширение «$($dir.Name)» пропущено"; continue }
+        # Имя внутри выгрузки: расширение Тесея могли загрузить в чужое расширение базы.
+        $inner = Get-ExtensionName $dir.FullName
+        if ($inner -and $ExcludeExtensions -contains $inner) { Write-Log "Расширение «$($dir.Name)» пропущено: в нём «$inner»"; continue }
         $sid = if ($extMap.ContainsKey($dir.Name)) { $extMap[$dir.Name] } else { Get-SourceId $dir.Name }
         $Items += [pscustomobject]@{ Name = $dir.Name; Dir = $dir.FullName; Source = $sid; Auto = $true }
     }
@@ -908,6 +919,30 @@ foreach ($item in $Items) {
         Write-Log ("Передача {0:N0} МБ в Ариадну" -f ((Get-Item $zip).Length / 1MB))
         Invoke-Refresh $item $zip
         Remove-Item $zip -ErrorAction SilentlyContinue
+    }
+}
+# Расширения, которых больше нет в базе, — убрать из Ариадны. Только когда выгружены все расширения
+# базы (активные и нет) и выгрузка удалась: иначе список неполон.
+if ($AutoExtensions -and (Test-Path $AllExtDir)) {
+    $keep = @($Items | Where-Object { $_.Auto } | ForEach-Object { $_.Source }) -join ','
+    $url = "$AriadnaUrl/api/projects/$([uri]::EscapeDataString($Project))/extensions/prune"
+    $resp = Join-Path $LogDir 'prune_response.json'
+    $keepFile = Join-Path $LogDir 'prune_keep.txt'
+    [System.IO.File]::WriteAllText($keepFile, $keep, (New-Object System.Text.UTF8Encoding $false))
+    $auth = if ($Token) { @('-H', "Authorization: Bearer $Token") } else { @() }
+    $code = Invoke-Curl (@('-sS', '-o', $resp, '-w', '%{http_code}', '-X', 'POST', '--max-time', '300') + $auth +
+                         @('-F', "keep=<$keepFile", $url))
+    $body = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
+    if ($code -eq '200') {
+        $gone = @()
+        try { $gone = @(($body | ConvertFrom-Json).removed | ForEach-Object { if ($_.label) { $_.label } else { $_.id } }) } catch { }
+        if ($gone.Count -gt 0) {
+            Write-Log ("Удалены из Ариадны расширения, которых больше нет в базе: {0}" -f ($gone -join ', '))
+            Write-UiNote ("Убраны из Ариадны (в базе их больше нет): {0}" -f ($gone -join ', '))
+        }
+    } elseif ($code -ne '404') {
+        # 404 — Ариадна старой версии, без удаления расширений.
+        Write-Log "ПРЕДУПРЕЖДЕНИЕ: удалённые из базы расширения не убраны из Ариадны (HTTP $code): $body"
     }
 }
 Invoke-ProjectReindex

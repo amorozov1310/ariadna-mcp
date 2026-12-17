@@ -45,7 +45,7 @@ _SERVER_ADMIN_GET = _ADMIN_GET
 _PROJECT_PATH = re.compile(r'^/(?:api/)?projects/([^/]+)(?:/|$)')
 
 # Что недоступно сессии входа по ссылке (src/web_sessions.py), даже с ролью «пользователь».
-_WEB_SESSION_DENIED = re.compile(r'^/api/projects/[^/]+/(reindex$|platform-help|sources/|extensions$)')
+_WEB_SESSION_DENIED = re.compile(r'^/api/projects/[^/]+/(reindex$|platform-help|sources/|extensions(/prune)?$)')
 
 _stores: dict[str, TokenStore] = {}  # резерв для запуска Web UI без main.py
 _DELTA_ROUTE = re.compile(r'^/api/projects/[^/]+/sources/[^/]+/delta$')

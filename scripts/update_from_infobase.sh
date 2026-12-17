@@ -457,6 +457,10 @@ if [ "$AUTO_EXT" = 1 ] && [ -d "$ALL_EXT_DIR" ]; then
         dir="${dir%/}"; ext="$(basename "$dir")"
         [ -f "$dir/Configuration.xml" ] || continue
         if excluded "$ext"; then log "Расширение «$ext» пропущено"; continue; fi
+        # Имя внутри выгрузки: расширение Тесея могли загрузить в чужое расширение базы.
+        inner="$(awk '/<ChildObjects>/ { sub(/<ChildObjects>.*/, ""); print; exit } { print }' "$dir/Configuration.xml" \
+            | grep -o '<Name>[^<]*</Name>' | head -n 1 | sed 's/<[^>]*>//g')"
+        if [ -n "$inner" ] && excluded "$inner"; then log "Расширение «$ext» пропущено: в нём «$inner»"; continue; fi
         ITEMS+=("$ext|$dir|$(ext_source "$ext")|1")
         found="${found:+$found, }$ext"
     done
@@ -812,6 +816,31 @@ send_platform_help() {
         ui_done_warn 'Справка платформы не загрузилась — попробуем в следующий раз'
     fi
 }
+
+# Расширения, которых больше нет в базе, — убрать из Ариадны. Только когда выгружены все расширения
+# базы (активные и нет) и выгрузка удалась: иначе список неполон.
+if [ "$AUTO_EXT" = 1 ] && [ -d "$ALL_EXT_DIR" ]; then
+    keep=''
+    for item in "${ITEMS[@]}"; do
+        IFS='|' read -r name dir sid auto <<< "$item"
+        [ "$auto" = 1 ] && keep="${keep:+$keep,}$sid"
+    done
+    printf '%s' "$keep" > "$LOG_DIR/prune_keep.txt"
+    auth=()
+    [ -n "${ARIADNA_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $ARIADNA_TOKEN")
+    code=$(curl -sS -o "$LOG_DIR/prune_response.json" -w '%{http_code}' -X POST --max-time 300 "${auth[@]}" \
+        -F "keep=<$LOG_DIR/prune_keep.txt" "$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/extensions/prune")
+    if [ "$code" = 200 ]; then
+        gone=$(grep -o '"label": *"[^"]*"' "$LOG_DIR/prune_response.json" | sed 's/^"label": *"//; s/"$//' | paste -sd, - | sed 's/,/, /g')
+        if [ -n "$gone" ]; then
+            log "Удалены из Ариадны расширения, которых больше нет в базе: $gone"
+            ui_note "Убраны из Ариадны (в базе их больше нет): $gone"
+        fi
+    elif [ "$code" != 404 ]; then
+        # 404 — Ариадна старой версии, без удаления расширений.
+        log "ПРЕДУПРЕЖДЕНИЕ: удалённые из базы расширения не убраны из Ариадны (HTTP $code): $(cat "$LOG_DIR/prune_response.json" 2>/dev/null)"
+    fi
+fi
 
 project_reindex
 send_platform_help
