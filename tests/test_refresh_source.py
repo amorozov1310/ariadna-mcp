@@ -979,8 +979,9 @@ def _batch_dump(tmp_path, python):
 def _check_batch(server, log):
     calls = server.state['calls']
     paths = [p for p, _ in calls]
+    # Перед переиндексацией — список расширений базы (удалить из Ариадны пропавшие).
     assert paths == ['/api/projects/p/sources/Доработки/extension', '/api/projects/p/sources/Доработки/delta',
-                     '/api/projects/p/reindex'], log
+                     '/api/projects/p/extensions/prune', '/api/projects/p/reindex'], log
     assert calls[1][1] is True, 'разница отправлена без reindex=0'
     assert 'main: без изменений' in log and 'индексация — после всех источников' in log
     assert 'Проект переиндексирован' in log

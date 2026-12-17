@@ -107,6 +107,8 @@ class _RecordingAriadna:
                 calls.append((path, body))
                 if path.endswith('/extension'):
                     self._json({'created': ensure_status == 201}, ensure_status)
+                elif path.endswith('/extensions/prune'):
+                    self._json({'removed': [{'id': 'Старое', 'label': 'Старое расширение'}]})
                 else:
                     self._json({'status': 'ready', 'duration_sec': 1,
                                 'index': {'total_modules': 1, 'total_procedures': 1}})
@@ -119,12 +121,16 @@ class _RecordingAriadna:
         self.httpd.shutdown()
 
 
-def _dump_with_extensions(tmp_path):
+def _dump_with_extensions(tmp_path, misplaced=False):
     dump = tmp_path / 'dump'
     (dump / 'config').mkdir(parents=True)
     (dump / 'config' / 'Configuration.xml').write_text('<x/>', encoding='utf-8')
-    for name, synonym in (('РасширениеКлиента', 'Доработки &amp; отчёты'), ('TeseyShell', 'Тесей')):
-        ext = dump / 'ext-all' / name
+    items = [('РасширениеКлиента', 'Доработки &amp; отчёты'), ('TeseyShell', 'Тесей')]
+    # Расширение Тесея по ошибке загружено в чужое расширение базы: папка — его имя, внутри — TeseyShell.
+    if misplaced: items.append(('ЧужоеИсправление', 'Тесей'))
+    for folder, synonym in items:
+        name = 'TeseyShell' if folder == 'ЧужоеИсправление' else folder
+        ext = dump / 'ext-all' / folder
         (ext / 'CommonModules').mkdir(parents=True)
         (ext / 'Configuration.xml').write_text(
             '<MetaDataObject xmlns:v8="v8"><Configuration><Properties><Name>' + name + '</Name><Synonym><v8:item>'
@@ -162,8 +168,12 @@ def test_powershell_robot_sends_all_extensions_except_tesey(tmp_path):
     paths = [p for p, _ in server.calls]
     assert paths == ['/api/projects/p/sources/main/refresh',
                      '/api/projects/p/sources/РасширениеКлиента/extension',
-                     '/api/projects/p/sources/РасширениеКлиента/refresh'], out
+                     '/api/projects/p/sources/РасширениеКлиента/refresh',
+                     '/api/projects/p/extensions/prune'], out
     label = server.calls[1][1]
+    keep = server.calls[3][1]
+    assert 'РасширениеКлиента'.encode() in keep and b'TeseyShell' not in keep
+    assert 'Старое расширение' in out
     assert 'Доработки & отчёты'.encode() in label and 'не то'.encode() not in label
     assert 'TeseyShell' in out and 'пропущено' in out
 
@@ -210,8 +220,10 @@ def test_bash_robot_sends_all_extensions_except_tesey(tmp_path):
     assert proc.returncode == 0, out
     assert [p for p, _ in server.calls] == ['/api/projects/p/sources/main/refresh',
                                            '/api/projects/p/sources/РасширениеКлиента/extension',
-                                           '/api/projects/p/sources/РасширениеКлиента/refresh'], out
+                                           '/api/projects/p/sources/РасширениеКлиента/refresh',
+                                           '/api/projects/p/extensions/prune'], out
     assert 'Доработки & отчёты'.encode() in server.calls[1][1]
+    assert b'TeseyShell' not in server.calls[3][1] and 'Старое расширение' in out
     assert 'TeseyShell' in out and 'пропущено' in out
 
 
@@ -248,8 +260,10 @@ def _check_long(server, out):
     assert len(sid.encode('utf-8')) <= 64 and sid != LONG_EXT
     assert [p for p, _ in server.calls] == ['/api/projects/p/sources/main/refresh',
                                            f'/api/projects/p/sources/{sid}/extension',
-                                           f'/api/projects/p/sources/{sid}/refresh'], out
-    assert LONG_EXT.encode() in server.calls[1][1]       # подпись — полное имя расширения
+                                           f'/api/projects/p/sources/{sid}/refresh',
+                                           '/api/projects/p/extensions/prune'], out
+    assert LONG_EXT.encode() in server.calls[1][1]
+    assert sid.encode() in server.calls[3][1]            # в списке базы — тот же идентификатор       # подпись — полное имя расширения
 
 
 def test_long_extension_name_gets_valid_source_id():
@@ -453,3 +467,51 @@ def test_extension_source_id_rule_matches_robot():
     long = exact + 'a'
     sid = extension_source_id(long)
     assert sid != long and len(sid.encode('utf-8')) <= 64 and sid == 'Я' * 28 + '_' + sid[-6:]
+
+
+def test_powershell_robot_skips_tesey_loaded_into_other_extension(tmp_path):
+    server = _RecordingAriadna()
+    try:
+        proc, out = _run_ps_robot(server, _dump_with_extensions(tmp_path, misplaced=True))
+    finally:
+        server.close()
+    assert proc.returncode == 0, out
+    assert not any('ЧужоеИсправление' in p for p, _ in server.calls), out
+    assert 'ЧужоеИсправление' in out and 'пропущено' in out
+
+
+def test_bash_robot_skips_tesey_loaded_into_other_extension(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+    import pytest
+    if os.name == 'nt' or shutil.which('bash') is None or shutil.which('curl') is None:
+        pytest.skip('нужны bash и curl (POSIX)')
+    server = _RecordingAriadna()
+    dump = _dump_with_extensions(tmp_path, misplaced=True)
+    try:
+        script = Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.sh'
+        proc = subprocess.run(['bash', str(script), '--skip-dump', '--full', '--skip-platform-help',
+                               '--dump-dir', str(dump), '--ariadna-url', server.url, '--project', 'p',
+                               '--timeout-minutes', '2'], capture_output=True, text=True, timeout=300)
+    finally:
+        server.close()
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert not any('ЧужоеИсправление' in p for p, _ in server.calls), out
+
+
+def test_prune_removes_extensions_missing_from_base(web):  # noqa: F811
+    """Расширения, которых нет в списке базы, удаляются; основная конфигурация — никогда;
+    пустой список при имеющихся расширениях — отказ (похоже на сбой выгрузки)."""
+    pm, client, _ = web
+    for sid in ('ЕстьВБазе', 'Удалённое'):
+        assert client.post(f'/api/projects/p1/sources/{sid}/extension').status_code == 201
+    assert client.post('/api/projects/p1/extensions/prune', data={'keep': ''}).status_code == 409
+    r = client.post('/api/projects/p1/extensions/prune', data={'keep': 'ЕстьВБазе, main'})
+    assert r.status_code == 200 and [x['id'] for x in r.json()['removed']] == ['Удалённое'], r.text
+    assert {s.id for s in pm.get_project('p1').sources} == {'main', 'ЕстьВБазе'}
+    again = client.post('/api/projects/p1/extensions/prune', data={'keep': 'ЕстьВБазе'})
+    assert again.status_code == 200 and again.json()['removed'] == []
+    assert client.post('/api/projects/нет/extensions/prune', data={'keep': 'x'}).status_code == 404
