@@ -183,6 +183,23 @@ if (Test-FancyConsole) {
     # (полный в PowerShell 5.1 открывается секундами).
     $script:Ui.Runspace = [runspacefactory]::CreateRunspace([Management.Automation.Runspaces.InitialSessionState]::Create())
     $script:Ui.Runspace.Open()
+    # Щелчок мышью в окне включает режим выделения, и Windows останавливает вывод скрипта до Esc —
+    # кажется, что всё зависло. На время работы выделение выключаем, в Close-Ui возвращаем.
+    try {
+        if (-not ('NitiConsoleMode' -as [type])) {
+            Add-Type -Namespace '' -Name NitiConsoleMode -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int h);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);
+'@
+        }
+        $handle = [NitiConsoleMode]::GetStdHandle(-10)
+        $mode = [uint32]0
+        if ([NitiConsoleMode]::GetConsoleMode($handle, [ref]$mode)) {
+            $script:Ui.InputMode = $mode
+            [void][NitiConsoleMode]::SetConsoleMode($handle, ($mode -band (-bnot [uint32]0x40)) -bor [uint32]0x80)
+        }
+    } catch { }
 }
 
 function Format-UiText([string]$Text, [int]$Room) {
@@ -317,7 +334,10 @@ function Start-UiStep([string]$Text) {
                     $el = $ui.Watch.Elapsed
                     $clock = if ($el.TotalSeconds -ge 3) { ' {0}:{1:00}' -f [int][Math]::Floor($el.TotalMinutes), $el.Seconds } else { '' }
                     $frame = $ui.Frames[$i % $ui.Frames.Count]
-                    $room = $ui.Width - 6 - $frame.Length - $clock.Length
+                    # Окно могли сузить после запуска: длиннее окна строка переносится, и «\r»
+                    # перерисовывает уже вторую её половину — кажется, что всё зависло.
+                    $cols = try { [Console]::WindowWidth - 1 } catch { $ui.Width }
+                    $room = [Math]::Min($ui.Width, $cols) - 6 - $frame.Length - $clock.Length
                     $text = if ($ui.Text.Length -le $room) { $ui.Text } else { $ui.Text.Substring(0, [Math]::Max(1, $room - 1)) + '…' }
                     [Console]::Write("`r  ")
                     [Console]::ForegroundColor = 'DarkYellow'; [Console]::Write($frame + ' ')
@@ -359,6 +379,9 @@ function Close-Ui {
     Stop-UiSpinner
     [Console]::ForegroundColor = $script:Ui.Fg
     try { [Console]::OutputEncoding = $script:Ui.Encoding } catch { }
+    if ($null -ne $script:Ui.InputMode) {
+        try { [void][NitiConsoleMode]::SetConsoleMode([NitiConsoleMode]::GetStdHandle(-10), $script:Ui.InputMode) } catch { }
+    }
 }
 
 trap {
