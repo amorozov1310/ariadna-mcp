@@ -191,6 +191,35 @@ def test_remove_source_requires_confirm():
             pm.close_all()
 
 
+def test_list_sources_shows_indexed_at_in_fixed_format():
+    """Время индексации — в конце строки: ` (indexed 2026-12-01T10:00:00)`;
+    без значения строка остаётся прежней (формат разбирает Тесей)."""
+    import re
+    pattern = re.compile(r'\s+\(indexed\s+(?P<at>[0-9][0-9T:\-. ]*)\)\s*$')
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pm = _pm_with_project(tmpdir)
+        try:
+            # Реальный индекс: indexed_at пишет индексатор (с микросекундами).
+            line = execute_tool(pm, 'list_sources', {'project_id': 'p1'}).splitlines()[1]
+            m = pattern.search(line)
+            assert m and re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d', m.group('at')), line
+
+            from src.core.search import SearchEngine
+            base = dict(pm.get_search('p1').list_sources()[0])
+            orig = SearchEngine.list_sources
+            try:
+                SearchEngine.list_sources = lambda self: [dict(base, indexed_at='2026-12-01T10:00:00.123456')]
+                line = execute_tool(pm, 'list_sources', {'project_id': 'p1'}).splitlines()[1]
+                assert line.endswith(' (indexed 2026-12-01T10:00:00)'), line
+                SearchEngine.list_sources = lambda self: [dict(base, indexed_at='')]
+                line = execute_tool(pm, 'list_sources', {'project_id': 'p1'}).splitlines()[1]
+                assert 'indexed' not in line, line
+            finally:
+                SearchEngine.list_sources = orig
+        finally:
+            pm.close_all()
+
+
 def test_remove_source_unknown_source_errors_without_deleting():
     with tempfile.TemporaryDirectory() as tmpdir:
         pm = _pm_with_project(tmpdir)

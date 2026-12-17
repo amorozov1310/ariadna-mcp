@@ -721,7 +721,13 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
             lines = [f"Sources ({len(sources)}):"]
             for s in sources:
                 cfg = f"{s.get('config_name','')} {s.get('config_version','')}".strip()
-                lines.append(f"  {s['id']} — {s['label']} [{s['source_type']}]" + (f" {cfg}" if cfg else ''))
+                line = f"  {s['id']} — {s['label']} [{s['source_type']}]" + (f" {cfg}" if cfg else '')
+                # Время индексации источника — в конце строки, формат фиксирован
+                # (его разбирает Тесей): ISO до секунд, без часового пояса.
+                indexed = str(s.get('indexed_at') or '').strip()[:19]
+                if indexed:
+                    line += f" (indexed {indexed})"
+                lines.append(line)
             return '\n'.join(lines)
 
         case 'get_index_status':
