@@ -19,6 +19,11 @@ class ConfigInfo:
     version: str = ''
     comment: str = ''
     compatibility_mode: str = ''
+    # Файлы объектов, которые не прочитались при разборе выгрузки:
+    # (полное имя объекта, путь относительно корня выгрузки, ошибка).
+    # Такой объект не удалён из конфигурации — индекс сохраняет его прежние
+    # строки (Indexer.index_metadata).
+    unreadable: list = field(default_factory=list)
 
 
 @dataclass

@@ -289,6 +289,20 @@ CREATE TABLE IF NOT EXISTS object_stat (
     digest    TEXT NOT NULL DEFAULT ''
 );
 
+-- Файлы объектов метаданных, которые не прочитались при последнем разборе
+-- выгрузки источника (повреждённый или недописанный XML: reindex во время
+-- выгрузки, частично скопированный архив). Объект из такого файла не
+-- считается удалённым — его прежние строки остаются (Indexer.index_metadata),
+-- а индекс помечается неполным (get_index_status, diagnose_index, Web UI).
+-- Отдельная таблица (IF NOT EXISTS): индекс старого формата не пересоздаётся.
+CREATE TABLE IF NOT EXISTS unreadable_files (
+    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    full_name TEXT NOT NULL,
+    path      TEXT NOT NULL DEFAULT '',
+    error     TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source_id, full_name)
+);
+
 -- Граф вызовов (calls_resolved) актуален: resolver — отпечаток кода
 -- Indexer.resolve_calls, которым он посчитан; dirty=1 — с тех пор менялись
 -- sources/modules/procedures/calls (Database.mark_graph_dirty в той же
@@ -890,7 +904,7 @@ class Database:
                       'module_stat', 'object_stat', 'graph_state', 'factory_cache', 'calls_resolved', 'calls', 'procedures', 'module_text_fts',
                       'module_text', 'form_events', 'modules',
                        'subsystem_content', 'forms', 'attributes', 'metadata_objects',
-                       'sources', 'index_state', 'parser_state']:
+                       'unreadable_files', 'sources', 'index_state', 'parser_state']:
             self.conn.execute(f"DELETE FROM {table}")
         self.conn.execute("DELETE FROM object_help_fts")
         for fts in ('metadata_fts', 'attributes_fts', 'procedures_fts'):
@@ -969,7 +983,18 @@ class Database:
         stats['progress_current'] = state['progress_current'] if state else 0
         stats['progress_total'] = state['progress_total'] if state else 0
         stats['progress_phase'] = state['progress_phase'] if state else ''
+        stats['unreadable_files'] = conn.execute(
+            "SELECT COUNT(*) FROM unreadable_files").fetchone()[0]
         return stats
+
+    def unreadable_files(self) -> list[dict]:
+        """Нечитаемые файлы объектов метаданных (таблица unreadable_files):
+        индекс неполный, объекты из них — с прошлой индексации."""
+        with self.read_lease() as conn:
+            rows = conn.execute(
+                """SELECT source_id, full_name, path, error FROM unreadable_files
+                   ORDER BY source_id, full_name""").fetchall()
+        return [dict(r) for r in rows]
 
     def get_kind_counts(self) -> dict[str, int]:
         """Разбивка объектов по видам, без остальной статистики (Этап U0).

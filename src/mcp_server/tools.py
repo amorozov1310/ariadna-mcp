@@ -315,6 +315,11 @@ _PAGED_TOOLS = ('search_metadata', 'search_attributes', 'find_references', 'list
 # Сколько процедур «Missing from index» показывает diagnose_index: на большой
 # конфигурации их тысячи, а для диагностики хватает первых.
 DIAGNOSE_MISSING_SHOWN = 100
+# Индекс неполный: файлы объектов метаданных не прочитались при последней
+# индексации (Indexer.index_metadata сохраняет прежние строки таких объектов).
+UNREADABLE_NOTE = ("индекс неполный — не прочитано файлов метаданных выгрузки: {n}; "
+                   "объекты из них показаны по прошлой индексации. Проверьте выгрузку "
+                   "(повреждённый или недописанный XML) и переиндексируйте")
 
 # get_procedure_context: сколько вызывающих и вызываемых показывать (дальше —
 # get_call_tree) и предел описания из комментария (строк и символов).
@@ -752,6 +757,8 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
             lines.append(f"Forms: {stats.get('forms', 0)}")
             lines.append(f"Modules: {stats.get('modules', 0)}")
             lines.append(f"Procedures: {stats.get('procedures', 0)}")
+            if stats.get('unreadable_files'):
+                lines.append(f"Incomplete: {UNREADABLE_NOTE.format(n=stats['unreadable_files'])}")
             if stats.get('kinds'):
                 lines.append("By kind:")
                 for k, v in stats['kinds'].items():
@@ -1209,7 +1216,15 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                 lines.append(f"\nExtra in index (not in files): {result['extra_count']}")
                 for e in result['extra'][:10]:
                     lines.append(f"  ⚠ {e['module']}.{e['name']}")
-            if not result['missing'] and not result['extra']:
+            unreadable = pm.get_db(project_id).unreadable_files()
+            if unreadable:
+                lines.append(f"\n--- Unreadable XML ---")
+                lines.append(UNREADABLE_NOTE.format(n=len(unreadable)))
+                for u in unreadable[:DIAGNOSE_MISSING_SHOWN]:
+                    lines.append(f"  ⚠ {u['full_name']} — {u['path']} ({u['error'][:120]})  @{u['source_id']}")
+                if len(unreadable) > DIAGNOSE_MISSING_SHOWN:
+                    lines.append(f"  … показано {DIAGNOSE_MISSING_SHOWN} из {len(unreadable)}")
+            elif not result['missing'] and not result['extra']:
                 lines.append("\n✅ Index is complete — all procedures accounted for.")
 
             ps = result.get('parser')

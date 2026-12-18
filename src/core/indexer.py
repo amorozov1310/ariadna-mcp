@@ -6,6 +6,7 @@ Indexer: populates per-project SQLite from an XML dump of the configuration
 import functools
 import hashlib
 import inspect
+import logging
 import os
 import time
 import zlib
@@ -18,6 +19,8 @@ from .db import Database
 from .register_info import object_properties
 from .knowledge_sources import query_refs
 from .metadata_model import ConfigInfo, MetadataObject
+
+logger = logging.getLogger('ariadna')
 
 
 def module_file_hash(file_path: str | Path, form_xml_path: str | Path = '') -> str:
@@ -128,7 +131,8 @@ class Indexer:
         stats = {
             'objects': 0, 'attributes': 0, 'forms': 0,
             'modules': 0, 'enum_values': 0, 'tabular_sections': 0,
-            'subsystem_items': 0,
+            'subsystem_items': 0, 'insert_errors': 0,
+            'unreadable': len(config.unreadable),
         }
 
         known = {r[0]: (r[1], r[2]) for r in conn.execute(
@@ -152,6 +156,7 @@ class Indexer:
                 continue
             obj_id = self._insert_object(conn, obj, source_id)
             if not obj_id:
+                stats['insert_errors'] += 1
                 continue
             stats['objects'] += 1
             conn.execute("INSERT OR REPLACE INTO object_stat (object_id, digest) VALUES (?, ?)",
@@ -184,15 +189,18 @@ class Indexer:
 
             # Attributes
             for attr in obj.attributes:
-                self._insert_attribute(conn, obj_id, attr)
+                if self._insert_attribute(conn, obj_id, attr) is None:
+                    stats['insert_errors'] += 1
                 stats['attributes'] += 1
 
             # Tabular sections
             for ts_name, ts_attrs in obj.tabular_sections.items():
-                self._insert_attribute_raw(conn, obj_id, ts_name, 'ТабличнаяЧасть')
+                if not self._insert_attribute_raw(conn, obj_id, ts_name, 'ТабличнаяЧасть'):
+                    stats['insert_errors'] += 1
                 stats['tabular_sections'] += 1
                 for ts_attr in ts_attrs:
-                    self._insert_attribute(conn, obj_id, ts_attr, prefix=f"ТЧ.{ts_name}")
+                    if self._insert_attribute(conn, obj_id, ts_attr, prefix=f"ТЧ.{ts_name}") is None:
+                        stats['insert_errors'] += 1
                     stats['attributes'] += 1
 
             # Forms
@@ -203,9 +211,10 @@ class Indexer:
 
             # Enum values
             for ev in obj.enum_values:
-                self._insert_attribute_raw(
-                    conn, obj_id, ev.name, 'ЗначениеПеречисления',
-                    synonym=ev.synonym, comment=ev.comment)
+                if not self._insert_attribute_raw(
+                        conn, obj_id, ev.name, 'ЗначениеПеречисления',
+                        synonym=ev.synonym, comment=ev.comment):
+                    stats['insert_errors'] += 1
                 stats['enum_values'] += 1
 
             # Common module → modules table. name uses the same fully
@@ -246,16 +255,42 @@ class Indexer:
         # — the UPSERT loop above never touches them, so clean them up
         # explicitly. Cascades to their attributes/forms/subsystem_content
         # and to any modules.object_id pointing at them.
+        #
+        # Нечитаемый файл объекта (config.unreadable) — не удаление: объект
+        # есть в Configuration.xml, просто файл повреждён или недописан.
+        # Удалять его строки нельзя — каскадом ушли бы модули, процедуры и
+        # вызовы, а у общего модуля сбросились бы флаги (глобальный,
+        # серверный) и разрешение вызовов пошло бы неверно. Прежние строки
+        # остаются (у вложенных подсистем — тоже), индекс помечается неполным.
         new_full_names = {obj.full_name for obj in objects}
+        kept = tuple(name for name, _path, _error in config.unreadable)
+
+        def kept_unreadable(full_name: str) -> bool:
+            return any(full_name == k or full_name.startswith(k + '.') for k in kept)
+
         stale_ids = [
             r['id'] for r in conn.execute(
                 "SELECT id, full_name FROM metadata_objects WHERE source_id=?", (source_id,))
-            if r['full_name'] not in new_full_names
+            if r['full_name'] not in new_full_names and not kept_unreadable(r['full_name'])
         ]
         if stale_ids:
             placeholders = ','.join('?' * len(stale_ids))
             conn.execute(f"DELETE FROM metadata_objects WHERE id IN ({placeholders})", stale_ids)
             self.db.mark_graph_dirty()          # каскадом удаляются и модули объектов
+
+        conn.execute("DELETE FROM unreadable_files WHERE source_id=?", (source_id,))
+        conn.executemany(
+            "INSERT OR REPLACE INTO unreadable_files (source_id, full_name, path, error) "
+            "VALUES (?, ?, ?, ?)",
+            [(source_id, name, path, error) for name, path, error in config.unreadable])
+        if config.unreadable:
+            logger.warning('Источник %s: не прочитано файлов метаданных: %d (%s) — '
+                           'прежние строки этих объектов сохранены, индекс неполный',
+                           source_id, len(config.unreadable),
+                           ', '.join(path for _n, path, _e in config.unreadable[:5]))
+        if stats['insert_errors']:
+            logger.warning('Источник %s: не записано строк метаданных: %d (подробности выше)',
+                           source_id, stats['insert_errors'])
 
         conn.commit()
 
@@ -291,7 +326,8 @@ class Indexer:
                 (source_id, obj.name, obj.full_name, obj.kind, obj.synonym, obj.comment,
                  obj.name.casefold(), obj.full_name.casefold(), (obj.synonym or '').casefold()))
             return cur.fetchone()[0]
-        except Exception:
+        except Exception as e:
+            logger.warning('Метаданные: объект %s не записан в индекс (%s)', obj.full_name, e)
             return None
 
     def _insert_attribute(self, conn, object_id: int, attr, prefix: str = '') -> int | None:
@@ -306,18 +342,23 @@ class Indexer:
                  getattr(attr, 'is_indexed', False), getattr(attr, 'check_fill', ''),
                  name.casefold()))
             return cur.lastrowid
-        except Exception:
+        except Exception as e:
+            logger.warning('Метаданные: реквизит %s (объект id=%s) не записан в индекс (%s)',
+                           name, object_id, e)
             return None
 
     def _insert_attribute_raw(self, conn, object_id: int, name: str, kind: str,
-                               type_desc: str = '', synonym: str = '', comment: str = ''):
+                               type_desc: str = '', synonym: str = '', comment: str = '') -> bool:
         try:
             conn.execute(
                 """INSERT INTO attributes (object_id, name, kind, type_desc, synonym, comment, name_cf)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (object_id, name, kind, type_desc, synonym, comment, name.casefold()))
-        except Exception:
-            pass
+            return True
+        except Exception as e:
+            logger.warning('Метаданные: %s %s (объект id=%s) не записан в индекс (%s)',
+                           kind, name, object_id, e)
+            return False
 
     # ============================================
     # BSL CODE INDEXING (Phase 2)

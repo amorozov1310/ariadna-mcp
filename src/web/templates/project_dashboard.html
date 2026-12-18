@@ -28,6 +28,20 @@
 
 {{ status_panel(project, index_error, True) }}
 
+{% if unreadable %}
+<div class="notice notice-warning mb-3" role="alert">
+    <svg class="icon icon-sm" aria-hidden="true"><use href="/static/icons.svg?v={{ asset_v }}#alert"/></svg>
+    <div>
+        <b>Индекс неполный: не прочитано файлов выгрузки — {{ unreadable|length }}.</b>
+        Объекты из них показаны по прошлой индексации. Проверьте выгрузку (повреждённый или
+        недописанный XML) и переиндексируйте.
+        <div class="text-muted text-sm mt-1">
+            {% for u in unreadable[:5] %}<span class="mono">{{ u.path }}</span>{% if not loop.last %}, {% endif %}{% endfor %}{% if unreadable|length > 5 %} и ещё {{ unreadable|length - 5 }}{% endif %}
+        </div>
+    </div>
+</div>
+{% endif %}
+
 {% if not project.sources %}
 <div class="card">
     {% if can_admin %}
