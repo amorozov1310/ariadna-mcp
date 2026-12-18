@@ -519,7 +519,46 @@ def execute_tool(pm: ProjectManager, tool: str, args: dict,
     if error:
         return error
     with pm.read_lease(project_id):
-        return _execute_tool_capped(pm, tool, args, capped, requested, allowed_projects)
+        text = _execute_tool_capped(pm, tool, args, capped, requested, allowed_projects)
+        if tool in _RECOMPUTE_NOTES and not is_error_text(text):
+            note = _recompute_note(pm, project_id, tool)
+            if note:
+                text = f"{text}\n{note}"
+        return text
+
+
+# Ответы, которые во время переиндексации могут быть неполными. Индекс
+# обновляется на месте: у переразобранных модулей до пересчёта графа рёбер
+# нет вовсе (каскад), а текст модулей пишется партиями. Полный снимок «по
+# поколениям» не нужен — достаточно честной пометки в самом ответе.
+GRAPH_RECOMPUTING_NOTE = ("(граф вызовов пересчитывается — ответ может быть неполным; "
+                          "повторите после окончания переиндексации, ход — get_index_status)")
+INDEX_RECOMPUTING_NOTE = ("(индекс пересчитывается — ответ может быть неполным; "
+                          "повторите после окончания переиндексации, ход — get_index_status)")
+_RECOMPUTE_NOTES = {
+    'get_call_tree': GRAPH_RECOMPUTING_NOTE,
+    'get_procedure_context': GRAPH_RECOMPUTING_NOTE,
+    'find_broken_calls': GRAPH_RECOMPUTING_NOTE,
+    'search_code': INDEX_RECOMPUTING_NOTE,
+}
+
+
+def _recompute_note(pm: ProjectManager, project_id: str, tool: str) -> str:
+    """Пометка неполноты, если проект переиндексируется (status
+    'indexing') или граф вызовов ждёт пересчёта (graph_state.dirty — для
+    инструментов графа; search_code граф не читает)."""
+    try:
+        if pm.get_project(project_id).status == 'indexing':
+            return _RECOMPUTE_NOTES[tool]
+        if _RECOMPUTE_NOTES[tool] is not GRAPH_RECOMPUTING_NOTE:
+            return ''
+        row = pm.get_db(project_id).read_conn().execute(
+            "SELECT dirty FROM graph_state WHERE id = 1").fetchone()
+    except (KeyError, sqlite3.Error):
+        return ''
+    # Нет строки — граф ещё ни разу не строился (проект не индексировался):
+    # тогда и ответ пустой, пометка о пересчёте была бы неправдой.
+    return GRAPH_RECOMPUTING_NOTE if row and row[0] else ''
 
 
 def _execute_tool_capped(pm: ProjectManager, tool: str, args: dict,
