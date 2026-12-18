@@ -10,7 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from .app import templates, get_pm, project_read_lease, registry_writable, visible_projects
 from ..core.project_manager import (PROJECT_GONE, ProjectFilesNotRemovedError,
                                      ReindexInProgressError, RegistryWriteBlocked,
-                                     REGISTRY_WRITE_BLOCKED_TEXT)
+                                     REGISTRY_WRITE_BLOCKED_TEXT, SourceIndexCleanupError)
 from ..core.source_delta import SOURCE_BUSY_TEXT, DeltaBusy
 
 logger = logging.getLogger('ariadna')
@@ -391,6 +391,8 @@ async def remove_source(project_id: str, source_id: str, next: str = Form('')):
         raise HTTPException(409, SOURCE_BUSY_TEXT) from None
     except ReindexInProgressError as e:
         raise HTTPException(409, f"Нельзя удалить часть проекта: {e}")
+    except SourceIndexCleanupError as e:
+        raise HTTPException(500, f"Не удалось удалить часть проекта: {e}") from e
     except (ValueError, KeyError) as e:
         raise HTTPException(400, str(e))
     return RedirectResponse(_back(project_id, next), status_code=303)

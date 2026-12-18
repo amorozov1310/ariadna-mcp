@@ -216,6 +216,17 @@ class ReindexInProgressError(RuntimeError):
         self.project_id = project_id
 
 
+class SourceIndexCleanupError(RuntimeError):
+    """Строки источника не удалось стереть из индекса — источник не удалён:
+    реестр и файлы не тронуты, удаление можно повторить."""
+
+    def __init__(self, project_id: str, source_id: str, cause: Exception):
+        super().__init__(f"не удалось удалить данные источника '{source_id}' из индекса проекта "
+                         f"'{project_id}': {cause}. Источник не удалён — повторите удаление")
+        self.project_id = project_id
+        self.source_id = source_id
+
+
 class ProjectNotFoundError(KeyError):
     """get_db: проекта нет в реестре — обычно его удалили, пока запрос шёл
     (см. _delete_project). KeyError — как прежде, но MCP и Web UI отличают
@@ -2193,21 +2204,49 @@ class ProjectManager:
         connect берёт замок открытия БД (_schema_lock по пути файла). Его
         нельзя брать под реестровым замком: get_db держит замок открытия и
         потом читает реестр — обратный порядок замыкал цикл (R5).
+
+        Индекса нет (проект не индексировали) — не ошибка удаления. Любой
+        другой сбой очистки (БД занята, диск) — SourceIndexCleanupError до
+        правки реестра: раньше он глотался, источник пропадал из реестра, а
+        его строки оставались в индексе и находились поиском.
+
+        После очистки граф вызовов пересчитывается сразу: каскад удаляет
+        рёбра в процедуры источника, и вызов, который разрешался в
+        расширение (оно предпочитается), до следующего reindex оставался
+        без ребра, хотя процедура основной конфигурации есть.
         """
+        index_path = self._index_path(project_id)
+        if not index_path.exists():
+            return
         try:
-            if self._index_path(project_id).exists():
-                db = Database(str(self._index_path(project_id)))
-                try:
-                    db.connect()
-                    db.init_schema()
-                    self._db_instances.add(db)
-                    self._clear_source_data(db, source_id)
-                    db.update_state()
-                finally:
-                    db.close()
+            db = Database(str(index_path))
+            try:
+                db.connect()
+                db.init_schema()
+                self._db_instances.add(db)
+                self._clear_source_data(db, source_id)
+                self._resolve_graph_after_cleanup(db, project_id, source_id)
+                db.update_state()
+            finally:
+                db.close()
+        except Exception as e:
+            logger.exception('Проект %s: данные источника %s не удалены из индекса',
+                             project_id, source_id)
+            raise SourceIndexCleanupError(project_id, source_id, e) from e
+
+    @staticmethod
+    def _resolve_graph_after_cleanup(db: Database, project_id: str, source_id: str) -> None:
+        """Пересчитать граф после удаления строк источника. Сбой пересчёта не
+        отменяет удаление: граф остаётся помеченным устаревшим (graph_state),
+        ответы графа говорят об этом, следующий reindex пересчитает."""
+        from .indexer import Indexer
+        try:
+            resolver = Indexer.resolver_fingerprint()
+            Indexer(db).resolve_calls()
+            db.set_graph_resolved(resolver)
         except Exception:
-            # Индекса ещё нет (проект не индексировали) — не ошибка удаления.
-            pass
+            logger.exception('Проект %s: граф вызовов не пересчитан после удаления источника %s '
+                             '— пересчитает следующий reindex', project_id, source_id)
 
     def _remove_source(self, project_id: str, source_id: str):
         # R12: проверка существования и удаление — атомарно, под реестровым
