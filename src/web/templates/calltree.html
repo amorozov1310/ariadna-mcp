@@ -23,6 +23,8 @@
         {% if n.line %}<span class="text-muted">· стр. {{ n.line }}</span>{% endif %}
         {% if n.resolved and n.confidence == 'name_only' %}<span class="badge badge-neutral" title="Сопоставлен только по имени процедуры">по имени</span>{% endif %}
         {% if many_parts and n.source_id in ext_ids %}<span class="badge badge-accent">{{ n.source_label }}</span>{% endif %}
+        {% if n.cycle %}<span class="badge badge-neutral" title="Процедура уже есть выше по этой ветке (рекурсия)">цикл</span>
+        {% elif n.repeat %}<span class="badge badge-neutral" title="Процедура уже есть в дереве; её вызовы показаны у первого вхождения (уровень {{ n.repeat_level }})">повтор</span>{% endif %}
     </div>
     {% if n.children %}
     <ul>{% for c in n.children %}{{ node(c, n.module_name) }}{% endfor %}</ul>
