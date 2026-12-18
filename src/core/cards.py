@@ -255,12 +255,23 @@ def _synonym_lookup(conn):
     return lookup
 
 
+# Столько id модулей уходит в один запрос build_cards (m.id IN (…)): с запасом
+# меньше предела числа параметров SQLite.
+MODULE_IDS_PER_QUERY = 500
+
+
 def build_cards(engine, source_id: str | None = None, module_name: str | None = None,
-                module_ids: set[int] | None = None) -> Iterator[ProcedureCard]:
+                module_ids: set[int] | None = None,
+                synonym_of=None) -> Iterator[ProcedureCard]:
     """Карточки процедур индекса (SearchEngine engine), по модулю за раз.
 
     Текст читается из индекса один раз на модуль; отсутствие текста даёт карточки
     с одним заголовком (body_available=False), а не пропуск процедур.
+
+    module_ids фильтруется в SQL (m.id IN (…)), а не после выборки всех
+    процедур: refresh_card_index вызывает сборку партиями, и раньше каждая
+    партия читала и сортировала все процедуры индекса. synonym_of — готовый
+    _synonym_lookup, чтобы не строить его на каждую партию.
     """
     conn = engine.db.read_conn()
     conds, params = [], []
@@ -270,19 +281,33 @@ def build_cards(engine, source_id: str | None = None, module_name: str | None = 
     if module_name:
         conds.append('m.name_cf = ?')
         params.append(module_name.casefold())
-    where = ('WHERE ' + ' AND '.join(conds)) if conds else ''
-    rows = conn.execute(
-        f"""SELECT p.id, p.name, p.kind, p.is_export, p.start_line, p.end_line,
-                   p.directive, p.signature, m.id AS module_id, m.name AS module_name,
-                   m.file_path, m.source_id
-            FROM procedures p JOIN modules m ON m.id = p.module_id
-            {where} ORDER BY m.source_id, m.name, p.start_line""", params).fetchall()
+    if module_ids is None:
+        id_parts: list[list[int] | None] = [None]
+    else:
+        ids = sorted(module_ids)
+        id_parts = [ids[i:i + MODULE_IDS_PER_QUERY]
+                    for i in range(0, len(ids), MODULE_IDS_PER_QUERY)]
+    rows = []
+    for part in id_parts:
+        part_conds, part_params = list(conds), list(params)
+        if part is not None:
+            part_conds.append(f"m.id IN ({','.join('?' * len(part))})")
+            part_params.extend(part)
+        where = ('WHERE ' + ' AND '.join(part_conds)) if part_conds else ''
+        rows += conn.execute(
+            f"""SELECT p.id, p.name, p.kind, p.is_export, p.start_line, p.end_line,
+                       p.directive, p.signature, m.id AS module_id, m.name AS module_name,
+                       m.file_path, m.source_id
+                FROM procedures p JOIN modules m ON m.id = p.module_id
+                {where} ORDER BY m.source_id, m.name, p.start_line""", part_params).fetchall()
+    if len(id_parts) > 1:
+        rows.sort(key=lambda r: (r['source_id'] or '', r['module_name'], r['start_line']))
 
-    synonym_of = _synonym_lookup(conn)
+    if synonym_of is None:
+        synonym_of = _synonym_lookup(conn)
     by_module: dict[int, list] = defaultdict(list)
     for r in rows:
-        if module_ids is None or r['module_id'] in module_ids:
-            by_module[r['module_id']].append(r)
+        by_module[r['module_id']].append(r)
 
     for procs in by_module.values():
         first = procs[0]
@@ -363,7 +388,7 @@ def refresh_card_index(engine, progress_cb=None, batch: int = 500) -> dict:
         conn.execute(f"""DELETE FROM card_chunks WHERE procedure_id IN
                          (SELECT id FROM procedures WHERE module_id IN ({marks}))""", part)
         conn.commit()
-        for card in build_cards(engine, module_ids=set(part)):
+        for card in build_cards(engine, module_ids=set(part), synonym_of=synonym_of):
             head = card.header()
             bodies = [(c.chunk_no, c.start_line, c.end_line, c.text) for c in card.chunks] \
                 or [(0, card.start_line, card.end_line, '')]
