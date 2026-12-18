@@ -76,6 +76,11 @@ class CodeSearchResult(NamedTuple):
     # путь) или SEARCH_CODE_FALLBACK_MODULES (резервный); None — ни один.
     modules_cap: int | None = None
     per_module_capped: bool = False   # в каком-то модуле строк больше SEARCH_CODE_MAX_PER_MODULE
+    # Вхождения найдены через FTS: кандидаты — модули со словом, которое
+    # НАЧИНАЕТСЯ с запроса. Модуль, где запрос есть только внутри
+    # идентификатора («Остатки» в «ТоварыНаСкладахОстатки»), туда не попадает,
+    # а резервный просмотр включается только при пустом ответе FTS.
+    prefix_only: bool = False
 
 
 def _fts_rows(conn, sql: str, params) -> list:
@@ -1055,6 +1060,7 @@ class SearchEngine:
 
         results, per_module_capped, unreadable, readable = self._extract_code_matches(
             rows[:cap], query, limit, offset=offset)
+        prefix_only = bool(results)
 
         # Fallback (D5: case-insensitive) — covers queries FTS5's unicode61
         # tokenizer won't prefix-match (e.g. leading punctuation).
@@ -1089,7 +1095,8 @@ class SearchEngine:
 
         return CodeSearchResult(self._attach_source_labels(results),
                                 bool(modules_cap) or per_module_capped, unreadable, readable,
-                                modules_cap=modules_cap, per_module_capped=per_module_capped)
+                                modules_cap=modules_cap, per_module_capped=per_module_capped,
+                                prefix_only=prefix_only)
 
     def _extract_code_matches(self, rows, query: str, limit: int,
                                max_per_module: int | None = None,
