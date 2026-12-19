@@ -9,6 +9,7 @@ removed — it never actually persisted anything, so every tool required
 project_id anyway; a single-project registry now just defaults to it).
 """
 
+import re
 import sqlite3
 
 from ..core.parser_fingerprint import index_uses_old_parser
@@ -330,6 +331,12 @@ UNREADABLE_NOTE = ("индекс неполный — не прочитано ф
 CONTEXT_CALLS_SHOWN = 20
 CONTEXT_COMMENT_LINES = 12
 CONTEXT_COMMENT_CHARS = 800
+
+# search_code одним словом, найденным через FTS: молчаливый промах по части
+# идентификатора иначе читается агентом как «больше нигде не используется».
+SEARCH_CODE_PREFIX_NOTE = ("(ищутся слова, начинающиеся с «{query}»: вхождение внутри "
+                           "идентификатора — например, …{query} в конце длинного имени — может "
+                           "не найтись; для такого поиска уточните запрос полным именем)")
 
 
 # ============================================
@@ -1056,6 +1063,11 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                 lines.append(f"(shown {len(page)}; {'; '.join(notes)})")
             else:
                 lines.append(_page_trailer(len(page), offset, limit, has_more))
+            # Перед итоговой строкой: она остаётся последней («shown N of N»,
+            # пределы выдачи, «use offset=N»).
+            query = (args.get('query') or '').strip()
+            if last.prefix_only and re.fullmatch(r'\w+', query):
+                lines.insert(len(lines) - 1, SEARCH_CODE_PREFIX_NOTE.format(query=query))
             return '\n'.join(lines)
 
         case 'get_module_outline':

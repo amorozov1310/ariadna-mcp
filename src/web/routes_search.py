@@ -485,6 +485,12 @@ def api_calltree_graph(
     })
 
 
+# Схема ссылок на объект: строк на один запрос «кто ссылается» и запросов на
+# всю схему (каждый — просмотр attributes).
+REF_GRAPH_ROWS = 100
+REF_GRAPH_MAX_QUERIES = 60
+
+
 @router.get("/api/projects/{project_id}/graph/references",
             dependencies=[Depends(project_read_lease)])
 def api_references_graph(
@@ -574,43 +580,65 @@ def api_references_graph(
                         r['source_label'] or r['source_id'] or '', is_root=True)
         root_ids.append((rid, r['full_name'], r['source_id']))
 
-    # For each root, walk references
-    def _walk_refs(root_id: int, root_full_name: str, root_src: str, level: int):
-        if level <= 0:
-            return
-
-        # Inbound: who points to this object (via attribute types)
-        short_name = root_full_name.split('.')[-1]
-        ref_conds = ["a.type_desc LIKE ?"]
-        ref_params: list = [f'%{short_name}%']
+    def _inbound(full_name: str) -> list:
+        """Кто ссылается на объект типом реквизита. Тот же casefold, что в
+        MCP find_references (a.type_desc LIKE без casefold — регистрозависим
+        для кириллицы), и только точное имя типа: «Номенклатура» не цепляет
+        «НоменклатураПоставщиков»."""
+        short_name = full_name.split('.')[-1]
+        ref_conds = ["casefold(a.type_desc) LIKE '%' || casefold(?) || '%'"]
+        ref_params: list = [short_name]
         if source_id:
             ref_conds.append("m.source_id = ?")
             ref_params.append(source_id)
-        inbound = conn.execute(
+        rows = conn.execute(
             f"""SELECT DISTINCT m.full_name, m.kind, m.source_id, s.label as source_label,
                        a.name as attr_name, a.type_desc
                 FROM attributes a JOIN metadata_objects m ON m.id = a.object_id
                 LEFT JOIN sources s ON s.id = m.source_id
                 WHERE {' AND '.join(ref_conds)}
-                LIMIT 100""",
-            ref_params).fetchall()
+                ORDER BY CASE WHEN casefold(a.type_desc) LIKE '%.' || casefold(?)
+                               OR casefold(a.type_desc) LIKE '%.' || casefold(?) || ',%'
+                          THEN 0 ELSE 1 END, m.full_name, a.name
+                LIMIT ?""",
+            ref_params + [short_name, short_name, REF_GRAPH_ROWS]).fetchall()
+        short_cf = short_name.casefold()
+        return [r for r in rows
+                if any(part.strip().split('.')[-1].casefold() == short_cf
+                       for part in (r['type_desc'] or '').split(','))]
 
-        for r in inbound:
-            if r['full_name'] == root_full_name:
-                continue   # skip self-refs for clarity
-            nid = _add_node(r['full_name'], r['kind'], r['source_id'] or '',
-                            r['source_label'] or r['source_id'] or '')
-            edges.append({
-                'from': nid, 'to': root_id,
-                'arrows': 'to',
-                'label': r['attr_name'],
-                'font': {'size': 9, 'color': '#64748b'},
-            })
-            if level > 1:
-                _walk_refs(nid, r['full_name'], r['source_id'], level - 1)
-
-    for rid, rname, rsrc in root_ids:
-        _walk_refs(rid, rname, rsrc, depth_int)
+    # Обход по уровням: каждый объект обходится один раз (раньше рекурсия без
+    # visited повторяла обход на каждом пути — до 1 + 100 + 10 000 полных
+    # просмотров attributes на глубине 3), а общее число запросов ограничено.
+    truncated = False
+    queries = 0
+    walked = {(rname, rsrc or '') for _rid, rname, rsrc in root_ids}
+    frontier = list(root_ids)
+    for _level in range(depth_int):
+        next_frontier = []
+        for node_id, full_name, src in frontier:
+            if queries >= REF_GRAPH_MAX_QUERIES:
+                truncated = True
+                break
+            queries += 1
+            for r in _inbound(full_name):
+                if r['full_name'] == full_name:
+                    continue   # skip self-refs for clarity
+                nid = _add_node(r['full_name'], r['kind'], r['source_id'] or '',
+                                r['source_label'] or r['source_id'] or '')
+                edges.append({
+                    'from': nid, 'to': node_id,
+                    'arrows': 'to',
+                    'label': r['attr_name'],
+                    'font': {'size': 9, 'color': '#64748b'},
+                })
+                key = (r['full_name'], r['source_id'] or '')
+                if key not in walked:
+                    walked.add(key)
+                    next_frontier.append((nid, r['full_name'], r['source_id']))
+        if truncated:
+            break
+        frontier = next_frontier
 
     legend = {}
     for n in nodes:
@@ -629,5 +657,6 @@ def api_references_graph(
         'depth': depth_int,
         'total_nodes': len(nodes),
         'total_edges': len(edges),
+        'truncated': truncated,
         'legend': list(legend.values()),
     })
