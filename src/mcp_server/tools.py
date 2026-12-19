@@ -308,6 +308,9 @@ def format_procedure_context(ctx: dict) -> str:
 # ~500 строк результата — это уже десятки тысяч токенов; дальше
 # листать через offset.
 MAX_LIMIT = 500
+# Потолки get_call_tree (сверх — с пометкой в ответе, не ошибкой).
+CALL_TREE_MAX_DEPTH = 10
+CALL_TREE_MAX_NODES = 2000
 _PAGED_TOOLS = ('search_metadata', 'search_attributes', 'find_references', 'list_objects',
                 'search_procedures', 'search_code', 'diff_from_base', 'update_conflicts',
                 'find_broken_calls', 'knowledge_sources', 'platform_help', 'check_platform_calls')
@@ -923,17 +926,32 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
             direction = (args.get('direction') or 'down').strip().lower()
             if direction not in ('down', 'up'):
                 return "Error: direction must be 'down' or 'up'"
+            # Потолки — здесь, а не в схеме параметров: `le` в схеме сузил бы
+            # допустимые входы контракта 1.x. Превышение не ошибка, а пометка.
+            depth = int(args.get('depth', 3))
+            max_nodes = int(args.get('max_nodes', 200))
+            caps = []
+            if depth > CALL_TREE_MAX_DEPTH:
+                caps.append(f"depth ограничена до {CALL_TREE_MAX_DEPTH}")
+                depth = CALL_TREE_MAX_DEPTH
+            if max_nodes > CALL_TREE_MAX_NODES:
+                caps.append(f"max_nodes ограничен до {CALL_TREE_MAX_NODES}")
+                max_nodes = CALL_TREE_MAX_NODES
+            depth, max_nodes = max(1, depth), max(1, max_nodes)
             db = pm.get_db(project_id)
             ca = CallAnalyzer(db)
             tree = ca.build_call_tree(
                 args.get('procedure_name', ''),
                 module_name=args.get('module_name') or None,
                 direction=direction,
-                depth=int(args.get('depth', 3)),
+                depth=depth,
                 source_id=source_id,
-                max_nodes=int(args.get('max_nodes', 200)),
+                max_nodes=max_nodes,
             )
-            return ca.format_tree_simple(tree)
+            text = ca.format_tree_simple(tree)
+            if caps and tree is not None:
+                text += f"\n({'; '.join(caps)})"
+            return text
 
         case 'search_code':
             from ..core import search as search_mod
