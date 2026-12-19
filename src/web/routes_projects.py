@@ -105,11 +105,22 @@ def project_dashboard(request: Request, project_id: str):
     except Exception:
         counts = {}
 
+    # Индекс неполный: файлы объектов не прочитались при последней
+    # индексации (объекты из них — по прошлой индексации).
+    try:
+        unreadable = pm.get_db(project_id).unreadable_files()
+    except PROJECT_GONE:
+        raise
+    except Exception:
+        logger.exception("Не удалось прочитать список нечитаемых файлов проекта %s", project_id)
+        unreadable = []
+
     return templates.TemplateResponse(name="project_dashboard.html", request=request, context={
         "project": project,
         "stats": stats,
         "counts": counts,
         "kinds_breakdown": _kinds_breakdown(kinds),
+        "unreadable": unreadable,
         "index_error": pm.index_error(project_id) if project.status == 'error' else '',
     })
 

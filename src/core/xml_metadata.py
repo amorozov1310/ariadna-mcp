@@ -464,7 +464,9 @@ def parse_xml_dump(xml_root: str | Path) -> tuple[ConfigInfo, list[MetadataObjec
     """ConfigInfo и объекты метаданных из корня XML-выгрузки.
 
     Файл объекта, который не читается или повреждён, пропускается с
-    предупреждением в логе — остальные метаданные всё равно индексируются.
+    предупреждением в логе — остальные метаданные всё равно индексируются, а
+    сам объект попадает в config.unreadable: это не удаление объекта, и
+    индексатор оставляет его прежние строки.
     """
     root = Path(xml_root)
     conf_el = _object_element(root / 'Configuration.xml')
@@ -484,15 +486,21 @@ def parse_xml_dump(xml_root: str | Path) -> tuple[ConfigInfo, list[MetadataObjec
 
     sub_word = 'Подсистемы' if lang.ru else 'Subsystems'
 
-    def load(path: Path):
+    def load(path: Path, full_name: str):
         try:
             return _object_element(path)
         except (OSError, ET.ParseError) as e:
             logger.warning('Метаданные: не прочитан %s (%s)', path, e)
+            try:
+                rel = path.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(path)
+            # list.append атомарен — файлы читаются из пула потоков.
+            config.unreadable.append((full_name, rel, str(e)[:300]))
             return None
 
     def subsystem(dir_path: Path, name: str, full_name: str) -> list[MetadataObject]:
-        el = load(dir_path / f'{name}.xml')
+        el = load(dir_path / f'{name}.xml', full_name)
         if el is None:
             return []
         found = [with_help(_build_object(el, 'Subsystem', 'Подсистема', full_name, lang), dir_path / name)]
@@ -515,7 +523,7 @@ def parse_xml_dump(xml_root: str | Path) -> tuple[ConfigInfo, list[MetadataObjec
         plural, kind_ru = _KINDS[kind_en]
         if kind_en == 'Subsystem':
             return subsystem(root / plural, name, f'Подсистема.{name}')
-        el = load(root / plural / f'{name}.xml')
+        el = load(root / plural / f'{name}.xml', f'{kind_ru}.{name}')
         if el is None:
             return []
         obj = with_help(_build_object(el, kind_en, kind_ru, f'{kind_ru}.{name}', lang), root / plural / name)
@@ -531,4 +539,5 @@ def parse_xml_dump(xml_root: str | Path) -> tuple[ConfigInfo, list[MetadataObjec
         for found in pool.map(child_objects, list(_children_of(conf_el, 'ChildObjects'))):
             objects += found
 
+    config.unreadable.sort()
     return config, objects
