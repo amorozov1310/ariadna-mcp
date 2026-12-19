@@ -16,7 +16,8 @@ from ..core.platform_check import (LEVELS, ReportUnavailable, check_calls, check
                                    old_index_message)
 from ..core.platform_help import KINDS, KIND_ALIASES, format_entry, is_method_outside_help
 from ..core.project_manager import (PROJECT_GONE, ProjectManager,
-                                     ReindexInProgressError, REGISTRY_WRITE_BLOCKED_TEXT)
+                                     ReindexInProgressError, REGISTRY_WRITE_BLOCKED_TEXT,
+                                     SourceIndexCleanupError)
 from ..core.search import format_search_results, format_object_details
 from ..core.source_delta import SOURCE_BUSY_TEXT, DeltaBusy
 from . import semantic_search
@@ -913,7 +914,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
             except DeltaBusy:
                 # Занятый источник — обычный отказ (R6), без внутреннего текста.
                 return f'Error: {SOURCE_BUSY_TEXT}'
-            except (ReindexInProgressError, ValueError, KeyError) as e:
+            except (ReindexInProgressError, SourceIndexCleanupError, ValueError, KeyError) as e:
                 return f"Error: {e}"
 
         # Phase 2: BSL code analysis tools
