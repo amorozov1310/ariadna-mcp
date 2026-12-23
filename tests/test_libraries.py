@@ -199,7 +199,8 @@ def test_index_status_and_list_sources_show_versions(pm):
     assert 'СП = СтандартныеПодсистемы 3.1.10.100 (подсистема Подсистема.СтандартныеПодсистемы' in status
     assert 'переопределяемых 1' in status
     assert 'Демо = ДемоСБиблиотеками 2.0.1.1 (основная конфигурация)' in status
-    assert ('ДемоЛинейка = ДемоЛинейкаБазовая 2.0.1.1 (версия совпадает с конфигурацией, '
+    assert ('ДемоЛинейка = ДемоЛинейкаБазовая 2.0.1.1 (версия совпадает с конфигурацией — код линейки, '
+            'library=none его не скрывает, '
             'подсистема Подсистема.ДемоЛинейкаПодсистемы (по модулю регистрации)') in status
     assert ('ДМ = БиблиотекаДемоМаркировки (версия не вычислена: ДемоСемействоСервис.ВерсияПодсистемы("7")) '
             '(подсистема Подсистема.ДемоСемейство.Подсистемы.ДемоМаркировка, '
@@ -238,6 +239,20 @@ def test_filter_none_keeps_overrides(pm):
     meta = run(pm, 'search_metadata', query='Пользователи', library='none')
     assert 'Справочник.Пользователи' not in meta
     assert run(pm, 'find_references', object_name='Склады', library='none') == 'No results found.'
+
+
+def test_own_line_library_not_hidden_by_none(pm):
+    """Библиотека с версией конфигурации — код самой линейки: метка в выдаче
+    есть, а library=none её не скрывает; по имени фильтруется как обычно."""
+    members = _membership(pm)
+    assert members['ОбщийМодуль.ЛинейкаОбщий'] == {('демолинейкабазовая', 'own')}
+    every = run(pm, 'search_procedures', query='ЛинейкаВключена')
+    assert 'ЛинейкаОбщий.Модуль.ЛинейкаВключена() Экспорт' in every and 'lib:ДемоЛинейка' in every
+    assert run(pm, 'search_procedures', query='ЛинейкаВключена', library='none') == every
+    assert 'ЛинейкаВключена' in run(pm, 'search_procedures', query='', library='ДемоЛинейка')
+    # Библиотека с другой версией по-прежнему скрывается.
+    assert run(pm, 'search_procedures', query='ДемоУчетВключен', library='none') == 'No procedures found.'
+    assert 'код линейки, library=none его не скрывает' in run(pm, 'get_index_status')
 
 
 @pytest.mark.parametrize('value', ['СтандартныеПодсистемы', 'стандартныеподсистемы', 'СП', 'сп'])

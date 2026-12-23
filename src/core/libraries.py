@@ -74,6 +74,9 @@ STEM = 6
 
 ROLE_LIBRARY = 'library'
 ROLE_OVERRIDE = 'override'
+# Объект библиотеки самой линейки (версия = версии конфигурации): помечается,
+# но фильтр library=none его не скрывает.
+ROLE_OWN = 'own'
 KIND_LIBRARY = 'library'
 KIND_CONFIGURATION = 'configuration'
 # Значение фильтра library: без кода библиотек (точки переопределения остаются).
@@ -398,7 +401,8 @@ def _identify(found: _Found, config_name: str, config_version: str) -> dict | No
             'short_name': _short_library_name(_short_module_name(found.module_name)),
             'module_name': found.module_name, 'module_object_id': found.module_object_id,
             'module_cf': f'общиймодуль.{_short_module_name(found.module_name)}'.casefold(),
-            'subsystem': '', 'root_source': '', 'root_note': '', 'members': 0, 'overrides': 0}
+            'subsystem': '', 'root_source': '', 'root_note': '', 'members': 0, 'overrides': 0,
+            'own': not is_config and bool(version) and version == config_version}
 
 
 class _Tree:
@@ -551,7 +555,8 @@ def _refresh_source(conn, source_id: str, config_name: str, config_version: str)
         elif lib['module_object_id'] is not None:
             # Без корневой подсистемы известен хотя бы модуль регистрации.
             conn.execute("INSERT OR IGNORE INTO object_library (object_id, library_cf, role) "
-                         "VALUES (?, ?, ?)", (lib['module_object_id'], lib['name_cf'], ROLE_LIBRARY))
+                         "VALUES (?, ?, ?)", (lib['module_object_id'], lib['name_cf'],
+                                              ROLE_OWN if lib['own'] else ROLE_LIBRARY))
             lib['members'] = 1
         conn.execute(
             """INSERT INTO libraries (source_id, name, name_cf, short_name, version, version_expr,
@@ -566,18 +571,19 @@ def _refresh_source(conn, source_id: str, config_name: str, config_version: str)
 def _store_members(conn, lib: dict, root: int, tree: _Tree,
                    objects: dict[str, tuple[int, str, str]], foreign: set[int]) -> None:
     members: dict[int, str] = {}
+    base = ROLE_OWN if lib.get('own') else ROLE_LIBRARY
     stack = [root]
     while stack:
         sid = stack.pop()
-        members[sid] = ROLE_LIBRARY
+        members[sid] = base
         for item_cf in tree.content.get(sid, ()):
             hit = objects.get(item_cf)
             if hit is not None:
                 oid, kind, name = hit
-                members[oid] = ROLE_OVERRIDE if _is_override(kind, name) else ROLE_LIBRARY
+                members[oid] = ROLE_OVERRIDE if _is_override(kind, name) else base
         stack.extend(child for child in tree.children.get(sid, ()) if child not in foreign)
     if lib['module_object_id'] is not None:
-        members.setdefault(lib['module_object_id'], ROLE_LIBRARY)
+        members.setdefault(lib['module_object_id'], base)
     conn.executemany(
         "INSERT OR REPLACE INTO object_library (object_id, library_cf, role) VALUES (?, ?, ?)",
         [(oid, lib['name_cf'], role) for oid, role in members.items()])
@@ -628,7 +634,7 @@ def format_library(lib: dict) -> str:
         return f"{head} (основная конфигурация)"
     details = []
     if lib.get('version') and lib['version'] == lib.get('config_version'):
-        details.append('версия совпадает с конфигурацией')
+        details.append('версия совпадает с конфигурацией — код линейки, library=none его не скрывает')
     if lib.get('subsystem'):
         details.append(f"подсистема {lib['subsystem']}"
                        + (' (по модулю регистрации)' if lib.get('root_source') == 'module' else ''))

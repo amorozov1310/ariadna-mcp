@@ -433,7 +433,9 @@ CREATE TABLE IF NOT EXISTS libraries (
 ) WITHOUT ROWID;
 -- Принадлежность объекта библиотеке (через рекурсивный состав её корневой
 -- подсистемы). role: 'library' — код библиотеки, 'override' — модуль
--- *Переопределяемый (точка переопределения, по смыслу прикладной код).
+-- *Переопределяемый (точка переопределения, по смыслу прикладной код), 'own' —
+-- библиотека самой линейки (версия = версии конфигурации). library=none
+-- скрывает только 'library'.
 CREATE TABLE IF NOT EXISTS object_library (
     object_id  INTEGER NOT NULL REFERENCES metadata_objects(id) ON DELETE CASCADE,
     library_cf TEXT NOT NULL,
