@@ -698,12 +698,33 @@ project_reindex() {
         # начаться до того, как приняты наши разницы.
         sleep 10
     done
+    # Время в очереди Ариадны (progress_phase=queued) в таймаут не входит: он считает только
+    # саму индексацию. Старая Ариадна полей очереди не шлёт — тогда всё как раньше.
+    local poll="${ARIADNA_POLL_SEC:-5}" queue_cap="${ARIADNA_QUEUE_CAP_SEC:-21600}"
+    local queued=0 tick=$SECONDS now qinfo phase pos last_pos='' active
+    [ -n "${ARIADNA_TIMEOUT_SEC:-}" ] && limit="$ARIADNA_TIMEOUT_SEC"
     while :; do
-        sleep 5
+        sleep "$poll"
+        now=$SECONDS
         status="$(project_state status)"
         [ -n "$status" ] && [ "$status" != indexing ] && break
-        [ $((SECONDS - start)) -ge "$limit" ] && fail 2 "Переиндексация не закончилась за $TIMEOUT_MIN мин"
-        if [ $(((SECONDS - start) / 60)) -gt "$minute" ]; then minute=$(((SECONDS - start) / 60)); [ "$UI" = 1 ] || echo "  … идёт переиндексация $minute мин"; fi
+        phase='' pos=''
+        if [ -n "$status" ]; then
+            qinfo="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); p=d.get("queue_position"); print(d.get("progress_phase") or "-", p if isinstance(p,int) and not isinstance(p,bool) else "-")' "$LOG_DIR/project_status.json" 2>/dev/null)" || qinfo=''
+            phase="${qinfo%% *}" pos="${qinfo#* }"
+        fi
+        if [ "$phase" = queued ]; then
+            queued=$((queued + now - tick))
+            if [ "$pos" != - ] && [ "$pos" != "$last_pos" ]; then
+                last_pos="$pos"
+                ui_note "Ариадна: в очереди на переиндексацию, позиция $pos"
+            fi
+            [ "$queued" -ge "$queue_cap" ] && fail 2 "Переиндексация стоит в очереди Ариадны дольше $((queue_cap / 3600)) ч; останавливаюсь. Запустите робота позже"
+        fi
+        tick=$now
+        active=$((now - start - queued))
+        [ "$active" -ge "$limit" ] && fail 2 "Переиндексация не закончилась за $TIMEOUT_MIN мин"
+        if [ $((active / 60)) -gt "$minute" ]; then minute=$((active / 60)); [ "$UI" = 1 ] || echo "  … идёт переиндексация $minute мин"; fi
     done
     [ "$status" = ready ] || fail 2 "Переиндексация проекта завершилась ошибкой: $(project_state error)"
     log "Проект переиндексирован за $((SECONDS - start)) с"

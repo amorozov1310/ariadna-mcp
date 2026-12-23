@@ -786,14 +786,34 @@ function Invoke-ProjectReindex {
         # уже идущая могла начаться до того, как приняты наши разницы.
         Start-Sleep -Seconds 10
     }
+    # Время в очереди Ариадны (progress_phase = queued) в таймаут не входит: он считает только
+    # саму индексацию. Старая Ариадна полей очереди не шлёт — тогда всё как раньше.
     $minute = 0
+    $poll = if ($env:ARIADNA_POLL_SEC) { [double]$env:ARIADNA_POLL_SEC } else { 5.0 }
+    $queueCap = if ($env:ARIADNA_QUEUE_CAP_SEC) { [long]$env:ARIADNA_QUEUE_CAP_SEC * 1000 } else { 21600000 }
+    if ($env:ARIADNA_TIMEOUT_SEC) { $limit = [long]$env:ARIADNA_TIMEOUT_SEC * 1000 }
+    $queuedMs = 0; $tick = $sw.ElapsedMilliseconds; $lastPos = $null
     while ($true) {
-        Start-Sleep -Seconds 5
+        Start-Sleep -Milliseconds ([int]($poll * 1000))
+        $now = $sw.ElapsedMilliseconds
         $state = Get-ProjectStatus
         if ($state -and $state.status -ne 'indexing') { break }
-        if ($sw.ElapsedMilliseconds -ge $limit) { Fail 2 "Переиндексация не закончилась за $TimeoutMinutes мин" }
-        $now = [int]($sw.ElapsedMilliseconds / 60000)
-        if ($now -gt $minute -and -not $script:Ui) { $minute = $now; Write-Host "  … идёт переиндексация $minute мин" }
+        if ($state -and $state.progress_phase -eq 'queued') {
+            $queuedMs += $now - $tick
+            $pos = $state.queue_position
+            if ($null -ne $pos -and $pos -is [ValueType] -and $pos -ne $lastPos) {
+                $lastPos = $pos
+                Write-UiNote ("Ариадна: в очереди на переиндексацию, позиция {0}" -f $pos)
+            }
+            if ($queuedMs -ge $queueCap) {
+                Fail 2 ("Переиндексация стоит в очереди Ариадны дольше {0} ч; останавливаюсь. Запустите робота позже" -f [int]($queueCap / 3600000))
+            }
+        }
+        $tick = $now
+        $active = $now - $queuedMs
+        if ($active -ge $limit) { Fail 2 "Переиндексация не закончилась за $TimeoutMinutes мин" }
+        $cur = [int]($active / 60000)
+        if ($cur -gt $minute -and -not $script:Ui) { $minute = $cur; Write-Host "  … идёт переиндексация $minute мин" }
     }
     if ($state.status -ne 'ready') { Fail 2 "Переиндексация проекта завершилась ошибкой: $($state.error)" }
     Write-Log ("Проект переиндексирован за {0:N0} с" -f ($sw.ElapsedMilliseconds / 1000))
