@@ -1063,7 +1063,8 @@ def _run_queue_robot(tmp_path, script, env_extra, queue_script):
     finally:
         server.close()
     logs = ''.join(f.read_text(encoding='utf-8-sig') for f in (dump / 'logs').glob('update_*.log'))
-    return proc.returncode, logs + proc.stdout.decode('utf-8', 'replace') + proc.stderr.decode('utf-8', 'replace')
+    # Только файл журнала: те же строки робот дублирует в stdout (счёт повторов был бы вдвое больше).
+    return proc.returncode, logs + '\n' + proc.stderr.decode('utf-8', 'replace')
 
 
 def test_robot_queue_time_is_not_counted_in_timeout(tmp_path):
