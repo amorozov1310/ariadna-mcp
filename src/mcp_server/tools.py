@@ -19,6 +19,7 @@ from ..core.platform_help import KINDS, KIND_ALIASES, format_entry, is_method_ou
 from ..core.project_manager import (PROJECT_GONE, ProjectManager,
                                      ReindexInProgressError, REGISTRY_WRITE_BLOCKED_TEXT,
                                      SourceIndexCleanupError)
+from ..core.api_level import API, DEPRECATED, LABELS, level_suffix
 from ..core.libraries import format_library, suffix as library_suffix
 from ..core.search import format_search_results, format_object_details
 from ..core.source_delta import SOURCE_BUSY_TEXT, DeltaBusy
@@ -271,6 +272,11 @@ def format_procedure_context(ctx: dict) -> str:
         lines.append(f"Словарь: {', '.join('«' + t + '»' for t in g['terms'])}{note}")
     if ctx.get('region'):
         lines.append(f"Область: {ctx['region']}")
+    level = ctx.get('api_level')
+    if level:
+        hint = {API: '', DEPRECATED: ' — замена обычно названа в описании'}.get(
+            level, ' — может измениться при обновлении; для своего кода ищите search_procedures(api_only=true)')
+        lines.append(f"Назначение: {LABELS[level]}{hint}")
     if ctx.get('comment'):
         shown, size = [], 0
         for line in ctx['comment']:
@@ -966,7 +972,8 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                 lambda limit, offset: engine.search_procedures(
                     args.get('query', ''), module_filter=args.get('module_filter') or None,
                     export_only=args.get('export_only', False), source_id=source_id,
-                    limit=limit, offset=offset, library=library),
+                    limit=limit, offset=offset, library=library,
+                    api_only=bool(args.get('api_only', False))),
                 limit, offset)
             if not page:
                 return "No procedures found." if offset == 0 else f"No further results at offset={offset}."
@@ -976,7 +983,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                 src = f"  @{r.get('source_label','')}" if r.get('source_label') else ''
                 lines.append(
                     f"  {r['module_name']}.{r['name']}(){exp} "
-                    f"{r.get('directive', '')} [{r['start_line']}-{r['end_line']}]{src}{library_suffix(r)}"
+                    f"{r.get('directive', '')} [{r['start_line']}-{r['end_line']}]{src}{library_suffix(r)}{level_suffix(r)}"
                 )
             lines.append(_page_trailer(len(page), offset, limit, has_more))
             return '\n'.join(lines)
@@ -1126,7 +1133,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                 dir_str = f' {p["directive"]}' if p.get('directive') else ''
                 lines.append(
                     f"  {p['kind']} {p['name']}({p.get('params', '')[:40]}){exp}{dir_str} "
-                    f"[{p['start_line']}-{p['end_line']}]"
+                    f"[{p['start_line']}-{p['end_line']}]{level_suffix(p)}"
                 )
             return '\n'.join(lines)
 

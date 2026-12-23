@@ -779,6 +779,11 @@
         "type": "null|string",
         "required": false,
         "default": null
+      },
+      "api_only": {
+        "type": "boolean",
+        "required": false,
+        "default": false
       }
     },
     "read_only": true,

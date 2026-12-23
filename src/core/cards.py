@@ -533,7 +533,7 @@ def drop_common_terms(db, conn, terms: list[str]) -> list[str]:
 
 # Общие поля выдачи search_cards: границы процедуры и файл модуля — для
 # ссылки на источник (semantic_search_code), чтения фрагмента и get_procedure_code.
-_RESULT_COLUMNS = ('p.start_line AS proc_start, p.end_line AS proc_end, p.is_export, '
+_RESULT_COLUMNS = ('p.start_line AS proc_start, p.end_line AS proc_end, p.is_export, m.module_type, '
                    'p.kind AS proc_kind, m.file_path, m.id AS module_id')
 
 

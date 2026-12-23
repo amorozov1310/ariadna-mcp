@@ -15,6 +15,7 @@ import hashlib
 import re
 
 from ..core.cards import CARD_FORMAT, search_cards, word_roots
+from ..core.api_level import SKIPPED_MODULE_TYPES, ModuleLevels, level_suffix
 from ..core.libraries import suffix as library_suffix
 
 SCHEMA_VERSION = '1'
@@ -100,12 +101,14 @@ def search(engine, project_id: str, query: str, source_id: str | None,
         'module', 'module_name')
     terms = _terms(query)
     files: dict[int, list[str] | None] = {}
+    levels: dict[int, ModuleLevels] = {}
     items = []
     for n, (hit, lib) in enumerate(zip(page, libs), offset + 1):
         key = hit['module_id']
         if key not in files:
             content = engine.db.read_module_text(key)
             files[key] = content.splitlines() if content is not None else None
+            levels[key] = ModuleLevels(content)
         snippet, snippet_line = _snippet(files[key], hit, terms)
         items.append({
             'rank': n,
@@ -127,6 +130,8 @@ def search(engine, project_id: str, query: str, source_id: str | None,
             'snippet_line': snippet_line,
             'library': lib.get('library', ''),
             'library_role': lib.get('library_role', ''),
+            'api_level': (levels[key].level(hit['proc_start'])
+                          if hit['is_export'] and hit['module_type'] not in SKIPPED_MODULE_TYPES else ''),
         })
     if any(not i['snippet'] for i in items):
         warnings.append('для части результатов нет фрагмента кода в индексе')
@@ -164,7 +169,7 @@ def format_text(data: dict) -> str:
         flags += [_MATCH_LABEL.get(m, m) for m in item['match_methods']]
         lines.append(f"{item['rank']}. {item['module_name']}.{item['procedure_name']}  "
                      f"[строки {item['start_line']}-{item['end_line']}]  @{item['source_id']}"
-                     f"{library_suffix(item)}  ({', '.join(flags)})")
+                     f"{library_suffix(item)}{level_suffix(item)}  ({', '.join(flags)})")
         if item['snippet']:
             lines.append(f"   L{item['snippet_line']}: {item['snippet']}")
     for w in data['warnings']:
