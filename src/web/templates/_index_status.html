@@ -43,6 +43,7 @@ const PHASE_NAMES = {
     cards: 'карточки процедур для поиска',
     platform_check: 'проверка вызовов по справке платформы',
     base: 'копия индекса типовой',
+    queued: 'в очереди сервера',
 };
 
 // Первая замеренная точка прогресса — по ней считается скорость и оценка
@@ -82,7 +83,9 @@ function renderProgress(s) {
     } else {
         bar.hidden = true;
         eta.textContent = '';
-        text.textContent = 'Индексация' + (phase ? ` — ${phase}…` : '…');
+        text.textContent = (s.progress_phase === 'queued' && s.queue_position)
+            ? `Индексация — в очереди сервера, ${s.queue_position}-я`
+            : 'Индексация' + (phase ? ` — ${phase}…` : '…');
     }
 }
 

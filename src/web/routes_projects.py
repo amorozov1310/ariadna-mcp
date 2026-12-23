@@ -308,6 +308,9 @@ async def project_status(project_id: str):
         "progress_current": progress.get('progress_current', 0),
         "progress_total": progress.get('progress_total', 0),
         "progress_phase": progress.get('progress_phase', ''),
+        # Место в общей очереди переиндексаций сервера при progress_phase == 'queued'
+        # (1 — следующий); 0 — проект в очереди не стоит. См. docs/operations.md.
+        "queue_position": pm.reindex_queue_position(project_id),
         "error": pm.index_error(project_id) if project.status == 'error' else '',
         # Есть разница, принятая без индексации (delta с reindex=0): нужна переиндексация проекта.
         "pending_reindex": pm.pending_reindex(project_id),
