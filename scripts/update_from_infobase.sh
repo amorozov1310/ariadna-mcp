@@ -831,7 +831,16 @@ if [ "$AUTO_EXT" = 1 ] && [ -d "$ALL_EXT_DIR" ]; then
     code=$(curl -sS -o "$LOG_DIR/prune_response.json" -w '%{http_code}' -X POST --max-time 300 "${auth[@]}" \
         -F "keep=<$LOG_DIR/prune_keep.txt" "$ARIADNA_URL/api/projects/$(urlencode "$PROJECT")/extensions/prune")
     if [ "$code" = 200 ]; then
-        gone=$(grep -o '"label": *"[^"]*"' "$LOG_DIR/prune_response.json" | sed 's/^"label": *"//; s/"$//' | paste -sd, - | sed 's/,/, /g')
+        # Ответ — JSON с \uXXXX вместо кириллицы: имена разбирает python3 (без него — grep, как раньше).
+        gone=$(python3 -c 'import json,sys
+def labels(x):
+    if isinstance(x, dict):
+        if isinstance(x.get("label"), str): yield x["label"]
+        for v in x.values(): yield from labels(v)
+    elif isinstance(x, list):
+        for v in x: yield from labels(v)
+print(", ".join(labels(json.load(open(sys.argv[1], encoding="utf-8")))))' "$LOG_DIR/prune_response.json" 2>/dev/null) \
+            || gone=$(grep -o '"label": *"[^"]*"' "$LOG_DIR/prune_response.json" | sed 's/^"label": *"//; s/"$//' | paste -sd, - | sed 's/,/, /g')
         if [ -n "$gone" ]; then
             log "Удалены из Ариадны расширения, которых больше нет в базе: $gone"
             ui_note "Убраны из Ариадны (в базе их больше нет): $gone"
