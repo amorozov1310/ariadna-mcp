@@ -59,6 +59,8 @@ INSTRUCTIONS = """\
 - процедура: search_procedures → get_procedure_context (объявление, описание, кто вызывает
   и что вызывает — одним вызовом) → get_procedure_code (module_name, procedure_name из выдачи);
   структура модуля без чтения кода — get_module_outline;
+- какой метод вызвать из своего кода: search_procedures(api_only=true) — без служебных
+  и устаревших методов;
 - «кто вызывает / что вызывает»: get_call_tree (direction=up/down); передавайте
   module_name, если имя процедуры встречается в нескольких модулях;
 - текст внутри кода (запросы, присваивания, строки, комментарии): search_code;
@@ -109,6 +111,7 @@ if HAS_MCP:
         snippet_line: int
         library: str = Field(default='', description='Встроенная библиотека объекта модуля (СтандартныеПодсистемы и т. п., краткое имя), пусто — не библиотечный код')
         library_role: str = Field(default='', description='override — модуль *Переопределяемый библиотеки (точка переопределения)')
+        api_level: str = Field(default='', description='Назначение экспортного метода по областям модуля: api — программный интерфейс, subsystem — для других подсистем, deprecated — устаревший, internal — служебный; пусто — не размечено')
 
     class Freshness(BaseModel):
         index_state: str = Field(description='ready | indexing | error | empty')
@@ -435,7 +438,9 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         description="Поиск процедур и функций BSL по части имени (регистр не важен), с фильтром "
                      "по модулю и экспортности. Точные совпадения имени идут первыми. Каждая строка "
                      "выдачи — полное имя модуля и процедуры: передавайте их в get_procedure_code / "
-                     "get_call_tree. Для текста ВНУТРИ кода (присваивания, запросы) — search_code.",
+                     "get_call_tree. Для текста ВНУТРИ кода (присваивания, запросы) — search_code. "
+                     "Экспортные методы помечены: [программный интерфейс] — можно вызывать из своего кода, "
+                     "[служебный], [для других подсистем], [устаревший] — не стоит.",
         annotations=_READ_ONLY,
     )
     def search_procedures(
@@ -448,10 +453,11 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         limit: Annotated[int, Field(description=_LIMIT)] = 30,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
         library: Annotated[str | None, Field(description=_LIB)] = None,
+        api_only: Annotated[bool, Field(description="Только программный интерфейс: методы, предназначенные для вызова из другого кода (без служебных и устаревших)")] = False,
     ) -> str:
         return run(ctx, 'search_procedures', project_id=project_id, query=query,
                     module_filter=module_filter, export_only=export_only,
-                    source_id=source_id, limit=limit, offset=offset, library=library)
+                    source_id=source_id, limit=limit, offset=offset, library=library, api_only=api_only)
 
     @mcp.tool(
         description="Исходный код одной процедуры/функции с номерами строк. Модуль и имя "

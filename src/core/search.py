@@ -874,7 +874,7 @@ class SearchEngine:
     def search_procedures(self, query: str, module_filter: str | None = None,
                           export_only: bool = False, source_id: str | None = None,
                           limit: int = 30, offset: int = 0, *, exact: bool = False,
-                          library=None) -> list[dict]:
+                          library=None, api_only: bool = False) -> list[dict]:
         """Search procedures/functions by name (D5: case-insensitive).
 
         Параметры приводятся через casefold в Python до SQL: casefold(?) в
@@ -888,7 +888,12 @@ class SearchEngine:
         (сначала точное имя, затем LIKE-совпадения, внутри группы — по
         модулю и имени), поэтому ответ не меняется, а запросы с частым
         именем («ПриСозданииНаСервере») не платят за полный просмотр.
+
+        api_only — только методы программного интерфейса (src/core/api_level.py):
+        уровень считается по тексту модуля, поэтому совпадения отбираются в
+        Python по порядку выдачи, до заполнения страницы.
         """
+        from .api_level import API, attach_levels
         conn = self.db.read_conn()
         query_cf = query.casefold()
         if limit <= 0:
@@ -905,7 +910,7 @@ class SearchEngine:
             else:
                 extra_conds.append("m.name_cf LIKE '%' || ? || '%'")
                 extra_params.append(module_cf)
-        if export_only:
+        if export_only or api_only:
             extra_conds.append("p.is_export = 1")
         if source_id:
             extra_conds.append("m.source_id = ?")
@@ -917,7 +922,29 @@ class SearchEngine:
         extra = (' AND ' + ' AND '.join(extra_conds)) if extra_conds else ''
 
         columns = ("p.name, p.kind, p.is_export, p.directive, p.start_line, p.end_line, "
-                   "p.params, p.signature, m.name as module_name, m.module_type, m.source_id")
+                   "p.params, p.signature, m.id as module_id, m.name as module_name, m.module_type, m.source_id")
+
+        def finish(rows: list[dict]) -> list[dict]:
+            for r in rows:
+                r.pop('module_id', None)
+            return self.attach_libraries(self._attach_source_labels(rows), 'module', 'module_name')
+
+        if api_only:
+            # Порядок тот же, что у двух запросов ниже: точное имя, затем совпадения.
+            cond = "p.name_cf = ?" if exact else "p.name_cf LIKE '%' || ? || '%'"
+            found: list[dict] = []
+            matches = [dict(r) for r in conn.execute(
+                f"""SELECT {columns}
+                    FROM procedures p JOIN modules m ON m.id = p.module_id
+                    WHERE {cond}{extra}
+                    ORDER BY p.name_cf != ?, m.name, p.name""",
+                [query_cf] + extra_params + [query_cf])]
+            for start in range(0, len(matches), 200):
+                found += [r for r in attach_levels(self.db, matches[start:start + 200])
+                          if r['api_level'] == API]
+                if len(found) >= need:
+                    break
+            return finish(found[offset:need])
 
         exact_rows: list = []
         if not exact:
@@ -930,8 +957,7 @@ class SearchEngine:
                     ORDER BY m.name, p.name LIMIT ?""",
                 [query_cf] + extra_params + [need]).fetchall()
             if len(exact_rows) >= need:
-                return self.attach_libraries(self._attach_source_labels(
-                    [dict(r) for r in exact_rows[offset:offset + limit]]), 'module', 'module_name')
+                return finish(attach_levels(self.db, [dict(r) for r in exact_rows[offset:offset + limit]]))
 
         taken = exact_rows[offset:] if offset < len(exact_rows) else []
         remaining = limit - len(taken)
@@ -949,9 +975,7 @@ class SearchEngine:
                 FROM procedures p JOIN modules m ON m.id = p.module_id
                 WHERE {where}
                 ORDER BY m.name, p.name LIMIT ? OFFSET ?""", params).fetchall()
-        return self.attach_libraries(
-            self._attach_source_labels([dict(r) for r in taken] + [dict(r) for r in rows]),
-            'module', 'module_name')
+        return finish(attach_levels(self.db, [dict(r) for r in taken] + [dict(r) for r in rows]))
 
     def get_module_outline(self, module_name: str,
                             source_id: str | None = None) -> dict | None:
@@ -973,9 +997,11 @@ class SearchEngine:
             FROM procedures WHERE module_id = ? ORDER BY start_line""",
             (mod['id'],)).fetchall()
 
+        from .api_level import attach_levels
         return {
             'module': dict(mod),
-            'procedures': [dict(p) for p in procs],
+            'procedures': attach_levels(self.db, [
+                {**dict(p), 'module_id': mod['id'], 'module_type': mod['module_type']} for p in procs]),
             'source_id': mod['source_id'],
             'source_label': mod['source_label'] or mod['source_id'],
         }
@@ -988,6 +1014,7 @@ class SearchEngine:
         вызова) и что
         вызывает (разрешённые вызовы и неразрешённые имена). Строка — ошибка
         «не найдено» с подсказкой."""
+        from .api_level import SKIPPED_MODULE_TYPES, ModuleLevels
         from .cards import _regions, doc_comment_lines
         conn = self.db.read_conn()
         ids = resolve_module_ids(conn, module_name, source_id)
@@ -1015,6 +1042,8 @@ class SearchEngine:
             if 0 < proc['start_line'] <= len(regions):
                 region = regions[proc['start_line'] - 1]
             comment = doc_comment_lines(lines, proc['start_line'])
+        api_level = (ModuleLevels(content).level(proc['start_line'])
+                     if proc['is_export'] and mod['module_type'] not in SKIPPED_MODULE_TYPES else '')
 
         callers = [dict(r) for r in conn.execute(
             """SELECT m.name AS module_name, p.name AS procedure_name, COUNT(*) AS sites,
@@ -1043,6 +1072,7 @@ class SearchEngine:
             'glossary': {'terms': entry.terms, 'note': entry.note} if entry else None,
             'source_label': mod['source_label'] or mod['source_id'],
             'region': region,
+            'api_level': api_level,
             'comment': comment,
             'file_readable': bool(lines),
             'callers': callers,
