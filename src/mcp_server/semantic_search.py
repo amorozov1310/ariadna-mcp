@@ -15,6 +15,7 @@ import hashlib
 import re
 
 from ..core.cards import CARD_FORMAT, search_cards, word_roots
+from ..core.libraries import suffix as library_suffix
 
 SCHEMA_VERSION = '1'
 DEFAULT_LIMIT = 10
@@ -56,7 +57,7 @@ def _snippet(lines: list[str] | None, hit: dict, terms: list[str]) -> tuple[str,
 
 
 def search(engine, project_id: str, query: str, source_id: str | None,
-           limit: int | None, offset: int) -> dict | str:
+           limit: int | None, offset: int, library=None) -> dict | str:
     """Результат semantic_search_code: словарь (см. ADR 0002) или «Error: …»."""
     query = (query or '').strip()
     if not query:
@@ -88,14 +89,19 @@ def search(engine, project_id: str, query: str, source_id: str | None,
         warnings.append('идёт переиндексация: выдача — по текущему состоянию индекса')
 
     want = offset + limit + 1
-    hits = search_cards(engine, query, source_id=source_id, limit=want, pool=max(200, want * 4))
+    hits = search_cards(engine, query, source_id=source_id, limit=want, pool=max(200, want * 4),
+                        library=library)
     page = hits[offset:offset + limit]
     has_more = len(hits) > offset + limit
 
+    # Библиотека объекта модуля (src/core/libraries.py): пусто — не библиотечный код.
+    libs = engine.attach_libraries(
+        [{'module_name': h['module_name'], 'source_id': h['source_id']} for h in page],
+        'module', 'module_name')
     terms = _terms(query)
     files: dict[int, list[str] | None] = {}
     items = []
-    for n, hit in enumerate(page, offset + 1):
+    for n, (hit, lib) in enumerate(zip(page, libs), offset + 1):
         key = hit['module_id']
         if key not in files:
             content = engine.db.read_module_text(key)
@@ -119,6 +125,8 @@ def search(engine, project_id: str, query: str, source_id: str | None,
             'evidence_kind': 'source_excerpt' if snippet else 'card_header',
             'snippet': snippet,
             'snippet_line': snippet_line,
+            'library': lib.get('library', ''),
+            'library_role': lib.get('library_role', ''),
         })
     if any(not i['snippet'] for i in items):
         warnings.append('для части результатов нет фрагмента кода в индексе')
@@ -155,8 +163,8 @@ def format_text(data: dict) -> str:
         flags = ['экспорт'] if item['is_export'] else []
         flags += [_MATCH_LABEL.get(m, m) for m in item['match_methods']]
         lines.append(f"{item['rank']}. {item['module_name']}.{item['procedure_name']}  "
-                     f"[строки {item['start_line']}-{item['end_line']}]  @{item['source_id']}  "
-                     f"({', '.join(flags)})")
+                     f"[строки {item['start_line']}-{item['end_line']}]  @{item['source_id']}"
+                     f"{library_suffix(item)}  ({', '.join(flags)})")
         if item['snippet']:
             lines.append(f"   L{item['snippet_line']}: {item['snippet']}")
     for w in data['warnings']:

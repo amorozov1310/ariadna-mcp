@@ -173,12 +173,41 @@ class SearchEngine:
         return rows
 
     # ============================================
+    # ВСТРОЕННЫЕ БИБЛИОТЕКИ (src/core/libraries.py)
+    # ============================================
+
+    def list_libraries(self, source_id: str | None = None) -> list[dict]:
+        """Библиотеки и основная конфигурация, зарегистрированные в источниках."""
+        from .libraries import list_libraries
+        return list_libraries(self.db.read_conn(), source_id)
+
+    def library_filter(self, value: str | None):
+        """Параметр library → (LibraryFilter | None, текст ошибки | None)."""
+        from .libraries import resolve_filter
+        return resolve_filter(self.db.read_conn(), value)
+
+    def attach_libraries(self, rows: list[dict], by: str, name_key: str) -> list[dict]:
+        """Пометить строки выдачи библиотекой их объекта: поля library
+        (обозначение — краткое имя библиотеки) и library_role ('override' у точек переопределения).
+        by='object' — name_key содержит full_name объекта, 'module' — имя модуля."""
+        from .libraries import ROLE_OVERRIDE, object_libraries
+        keys = [(r.get(name_key), r.get('source_id')) for r in rows if r.get(name_key)]
+        found = object_libraries(self.db.read_conn(), keys, by)
+        for r in rows:
+            hit = found.get((r.get(name_key), r.get('source_id')))
+            if hit:
+                r['library'] = hit[0]
+                if hit[1] == ROLE_OVERRIDE:
+                    r['library_role'] = ROLE_OVERRIDE
+        return rows
+
+    # ============================================
     # SEARCH METHODS
     # ============================================
 
     def search_metadata(self, query: str, kind: str | None = None,
                          source_id: str | None = None, limit: int = 20,
-                         offset: int = 0) -> list[dict]:
+                         offset: int = 0, library=None) -> list[dict]:
         """Full-text search over metadata objects. Filter by source_id optionally.
 
         ``kind`` accepts either the internal RU canonical name or its EN
@@ -201,6 +230,10 @@ class SearchEngine:
         if source_id:
             filters.append("m.source_id = ?")
             filter_params.append(source_id)
+        if library is not None:
+            cond, cond_params = library.condition('m.id')
+            filters.append(cond)
+            filter_params.extend(cond_params)
         columns = "m.full_name, m.kind, m.name, m.synonym, m.comment, m.source_id"
         need = offset + limit
 
@@ -269,6 +302,10 @@ class SearchEngine:
                 if source_id:
                     conds.append("source_id = ?")
                     p.append(source_id)
+                if library is not None:
+                    cond, cond_params = library.condition('metadata_objects.id')
+                    conds.append(cond)
+                    p.extend(cond_params)
                 w = ' AND '.join(conds)
                 p.extend([limit, offset])
                 rows = conn.execute(
@@ -278,7 +315,8 @@ class SearchEngine:
                 if rows:
                     break
 
-        return self._attach_source_labels([dict(r) for r in rows])
+        return self.attach_libraries(self._attach_source_labels([dict(r) for r in rows]),
+                                      'object', 'full_name')
 
     def _ranked_metadata(self, query: str, filters: list[str], filter_params: list) -> list[dict]:
         """Объекты по любому из слов запроса (основы и корни, как у карточек
@@ -769,7 +807,7 @@ class SearchEngine:
         return [dict(r) for r in rows]
 
     def find_references(self, object_name: str, source_id: str | None = None,
-                         limit: int = 50, offset: int = 0) -> list[dict]:
+                         limit: int = 50, offset: int = 0, library=None) -> list[dict]:
         """Find where an object type is referenced in attribute types."""
         conn = self.db.read_conn()
         # D5: case-insensitive — type_desc isn't materialized into a _cf
@@ -780,6 +818,10 @@ class SearchEngine:
         if source_id:
             conds.append("m.source_id = ?")
             params.append(source_id)
+        if library is not None:
+            cond, cond_params = library.condition('m.id')
+            conds.append(cond)
+            params.extend(cond_params)
         w = ' AND '.join(conds)
         # The LIKE above is a substring match, so "Номенклатура" also hits
         # СправочникСсылка.НоменклатураПоставщиков — types naming exactly
@@ -795,7 +837,8 @@ class SearchEngine:
                               OR casefold(a.type_desc) LIKE '%.' || casefold(?) || ',%'
                          THEN 0 ELSE 1 END,
                         m.full_name, a.name LIMIT ? OFFSET ?""", params).fetchall()
-        return self._attach_source_labels([dict(r) for r in rows])
+        return self.attach_libraries(self._attach_source_labels([dict(r) for r in rows]),
+                                      'object', 'object_full_name')
 
     def list_objects(self, kind: str | None = None,
                       source_id: str | None = None, limit: int = 100,
@@ -830,7 +873,8 @@ class SearchEngine:
 
     def search_procedures(self, query: str, module_filter: str | None = None,
                           export_only: bool = False, source_id: str | None = None,
-                          limit: int = 30, offset: int = 0, *, exact: bool = False) -> list[dict]:
+                          limit: int = 30, offset: int = 0, *, exact: bool = False,
+                          library=None) -> list[dict]:
         """Search procedures/functions by name (D5: case-insensitive).
 
         Параметры приводятся через casefold в Python до SQL: casefold(?) в
@@ -866,6 +910,10 @@ class SearchEngine:
         if source_id:
             extra_conds.append("m.source_id = ?")
             extra_params.append(source_id)
+        if library is not None:
+            cond, cond_params = library.condition('m.object_id')
+            extra_conds.append(cond)
+            extra_params.extend(cond_params)
         extra = (' AND ' + ' AND '.join(extra_conds)) if extra_conds else ''
 
         columns = ("p.name, p.kind, p.is_export, p.directive, p.start_line, p.end_line, "
@@ -882,8 +930,8 @@ class SearchEngine:
                     ORDER BY m.name, p.name LIMIT ?""",
                 [query_cf] + extra_params + [need]).fetchall()
             if len(exact_rows) >= need:
-                return self._attach_source_labels(
-                    [dict(r) for r in exact_rows[offset:offset + limit]])
+                return self.attach_libraries(self._attach_source_labels(
+                    [dict(r) for r in exact_rows[offset:offset + limit]]), 'module', 'module_name')
 
         taken = exact_rows[offset:] if offset < len(exact_rows) else []
         remaining = limit - len(taken)
@@ -901,7 +949,9 @@ class SearchEngine:
                 FROM procedures p JOIN modules m ON m.id = p.module_id
                 WHERE {where}
                 ORDER BY m.name, p.name LIMIT ? OFFSET ?""", params).fetchall()
-        return self._attach_source_labels([dict(r) for r in taken] + [dict(r) for r in rows])
+        return self.attach_libraries(
+            self._attach_source_labels([dict(r) for r in taken] + [dict(r) for r in rows]),
+            'module', 'module_name')
 
     def get_module_outline(self, module_name: str,
                             source_id: str | None = None) -> dict | None:
@@ -1002,15 +1052,15 @@ class SearchEngine:
 
     def search_code(self, query: str, file_pattern: str | None = None,
                     source_id: str | None = None, limit: int = 30,
-                    offset: int = 0) -> list[dict]:
+                    offset: int = 0, library=None) -> list[dict]:
         """Вхождения query в тексте модулей — см. search_code_limited(); здесь
         только результаты, без признака сработавшего предела (Web UI)."""
         return self.search_code_limited(query, file_pattern=file_pattern, source_id=source_id,
-                                        limit=limit, offset=offset).results
+                                        limit=limit, offset=offset, library=library).results
 
     def search_code_limited(self, query: str, file_pattern: str | None = None,
                             source_id: str | None = None, limit: int = 30,
-                            offset: int = 0) -> CodeSearchResult:
+                            offset: int = 0, library=None) -> CodeSearchResult:
         """
         Full-text search over the raw source of every indexed BSL module
         (Этап 3 / D6) — finds assignments, query text (SELECT ...),
@@ -1042,6 +1092,10 @@ class SearchEngine:
         if file_pattern:
             conds.append("m.file_path LIKE ?")
             params.append(f'%{file_pattern}%')
+        if library is not None:
+            cond, cond_params = library.condition('m.object_id')
+            conds.append(cond)
+            params.extend(cond_params)
         where = ' AND '.join(conds)
 
         # No "ORDER BY rank": module_text_fts uses detail=none (size
@@ -1074,6 +1128,10 @@ class SearchEngine:
             if file_pattern:
                 conds.append("file_path LIKE ?")
                 p.append(f'%{file_pattern}%')
+            if library is not None:
+                cond, cond_params = library.condition('modules.object_id')
+                conds.append(cond)
+                p.extend(cond_params)
             w = ' AND '.join(conds)
             cap = SEARCH_CODE_FALLBACK_MODULES
             rows = conn.execute(f"""
@@ -1093,7 +1151,8 @@ class SearchEngine:
             # его счётчики и описывают итог.
             unreadable, readable = fb_unreadable, fb_readable
 
-        return CodeSearchResult(self._attach_source_labels(results),
+        return CodeSearchResult(self.attach_libraries(self._attach_source_labels(results),
+                                                       'module', 'module_name'),
                                 bool(modules_cap) or per_module_capped, unreadable, readable,
                                 modules_cap=modules_cap, per_module_capped=per_module_capped,
                                 prefix_only=prefix_only)
@@ -1230,6 +1289,11 @@ for _method_name, _method in tuple(vars(SearchEngine).items()):
 # FORMATTERS (compact text for MCP responses)
 # ============================================
 
+def library_suffix(row: dict) -> str:
+    from .libraries import suffix
+    return suffix(row)
+
+
 def _src_suffix(row: dict) -> str:
     lbl = row.get('source_label') or row.get('source_id')
     return f"  @{lbl}" if lbl else ''
@@ -1260,7 +1324,7 @@ def format_search_results(results: list[dict], max_items: int = 20, start_index:
             parts.append(f"[{type_desc}]")
         if comment:
             parts.append(f"— {comment[:200] if r.get('help') and not r.get('glossary') else comment[:80]}")
-        parts.append(_src_suffix(r))
+        parts.append(_src_suffix(r) + library_suffix(r))
         lines.append(' '.join(p for p in parts if p))
     if len(results) > max_items:
         lines.append(f"... and {len(results) - max_items} more")

@@ -195,6 +195,11 @@
         "type": "integer",
         "required": false,
         "default": 0
+      },
+      "library": {
+        "type": "null|string",
+        "required": false,
+        "default": null
       }
     },
     "read_only": true,
@@ -676,6 +681,11 @@
         "type": "integer",
         "required": false,
         "default": 0
+      },
+      "library": {
+        "type": "null|string",
+        "required": false,
+        "default": null
       }
     },
     "read_only": true,
@@ -715,6 +725,11 @@
         "type": "integer",
         "required": false,
         "default": 0
+      },
+      "library": {
+        "type": "null|string",
+        "required": false,
+        "default": null
       }
     },
     "read_only": true,
@@ -759,6 +774,11 @@
         "type": "integer",
         "required": false,
         "default": 0
+      },
+      "library": {
+        "type": "null|string",
+        "required": false,
+        "default": null
       }
     },
     "read_only": true,
@@ -793,6 +813,11 @@
         "type": "integer",
         "required": false,
         "default": 0
+      },
+      "library": {
+        "type": "null|string",
+        "required": false,
+        "default": null
       }
     },
     "read_only": true,

@@ -19,9 +19,15 @@ from ..core.platform_help import KINDS, KIND_ALIASES, format_entry, is_method_ou
 from ..core.project_manager import (PROJECT_GONE, ProjectManager,
                                      ReindexInProgressError, REGISTRY_WRITE_BLOCKED_TEXT,
                                      SourceIndexCleanupError)
+from ..core.libraries import format_library, suffix as library_suffix
 from ..core.search import format_search_results, format_object_details
 from ..core.source_delta import SOURCE_BUSY_TEXT, DeltaBusy
 from . import semantic_search
+
+
+# Инструменты с необязательным параметром library (встроенные библиотеки).
+LIBRARY_FILTER_TOOLS = frozenset({'search_metadata', 'search_procedures', 'search_code',
+                                  'find_references'})
 
 
 def _write_blocked(pm: ProjectManager) -> str | None:
@@ -500,8 +506,13 @@ def semantic_search_payload(pm: ProjectManager, args: dict,
         if error:
             return error
     with pm.read_lease(project_id):
-        return semantic_search.search(pm.get_search(project_id), project_id, args.get('query', ''),
-                                      source_id, args.get('limit'), args.get('offset', 0))
+        engine = pm.get_search(project_id)
+        library, error = engine.library_filter(args.get('library'))
+        if error:
+            return error
+        return semantic_search.search(engine, project_id, args.get('query', ''),
+                                      source_id, args.get('limit'), args.get('offset', 0),
+                                      library=library)
 
 
 def execute_tool(pm: ProjectManager, tool: str, args: dict,
@@ -707,6 +718,13 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
     source_id = (args.get('source_id') or '').strip() or None
     limit_arg = args.get('limit')
     offset = int(args.get('offset', 0) or 0)
+    # Фильтр по встроенной библиотеке (src/core/libraries.py) — у инструментов
+    # поиска с параметром library; неизвестное имя — ошибка со списком.
+    library = None
+    if tool in LIBRARY_FILTER_TOOLS:
+        library, error = engine.library_filter(args.get('library'))
+        if error:
+            return error
 
     match tool:
         case 'search_metadata':
@@ -714,7 +732,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
             page, has_more = _paginate(
                 lambda limit, offset: engine.search_metadata(
                     args.get('query', ''), kind=args.get('kind') or None,
-                    source_id=source_id, limit=limit, offset=offset),
+                    source_id=source_id, limit=limit, offset=offset, library=library),
                 limit, offset)
             return _format_page(page, offset, limit, has_more)
 
@@ -742,7 +760,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
             page, has_more = _paginate(
                 lambda limit, offset: engine.find_references(
                     args.get('object_name', ''), source_id=source_id,
-                    limit=limit, offset=offset),
+                    limit=limit, offset=offset, library=library),
                 limit, offset)
             return _format_page(page, offset, limit, has_more)
 
@@ -783,6 +801,12 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                 if indexed:
                     line += f" (indexed {indexed})"
                 lines.append(line)
+                # Отдельной строкой с отступом: строку источника разбирают клиенты.
+                libs = [lib for lib in engine.list_libraries(s['id']) if lib['kind'] == 'library']
+                if libs:
+                    lines.append("    libraries: " + '; '.join(
+                        f"{lib['name']} {lib['version']}".strip()
+                        + (f" ({lib['short_name']})" if lib.get('short_name') else '') for lib in libs))
             return '\n'.join(lines)
 
         case 'get_index_status':
@@ -814,6 +838,12 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
             lines.append(f"Procedures: {stats.get('procedures', 0)}")
             if stats.get('unreadable_files'):
                 lines.append(f"Incomplete: {UNREADABLE_NOTE.format(n=stats['unreadable_files'])}")
+            libs = engine.list_libraries()
+            if libs:
+                many_sources = len({lib['source_id'] for lib in libs}) > 1
+                lines.append("Libraries (ПриДобавленииПодсистемы; фильтр поиска — library=…):")
+                for lib in libs:
+                    lines.append(f"  {format_library(lib)}" + (f"  @{lib['source_id']}" if many_sources else ''))
             if stats.get('kinds'):
                 lines.append("By kind:")
                 for k, v in stats['kinds'].items():
@@ -936,7 +966,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                 lambda limit, offset: engine.search_procedures(
                     args.get('query', ''), module_filter=args.get('module_filter') or None,
                     export_only=args.get('export_only', False), source_id=source_id,
-                    limit=limit, offset=offset),
+                    limit=limit, offset=offset, library=library),
                 limit, offset)
             if not page:
                 return "No procedures found." if offset == 0 else f"No further results at offset={offset}."
@@ -946,7 +976,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                 src = f"  @{r.get('source_label','')}" if r.get('source_label') else ''
                 lines.append(
                     f"  {r['module_name']}.{r['name']}(){exp} "
-                    f"{r.get('directive', '')} [{r['start_line']}-{r['end_line']}]{src}"
+                    f"{r.get('directive', '')} [{r['start_line']}-{r['end_line']}]{src}{library_suffix(r)}"
                 )
             lines.append(_page_trailer(len(page), offset, limit, has_more))
             return '\n'.join(lines)
@@ -1020,7 +1050,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
             def fetch_code(limit, offset):
                 found['last'] = engine.search_code_limited(
                     args.get('query', ''), file_pattern=args.get('file_pattern') or None,
-                    source_id=source_id, limit=limit, offset=offset)
+                    source_id=source_id, limit=limit, offset=offset, library=library)
                 return found['last'].results
 
             page, has_more = _paginate(fetch_code, limit, offset)
@@ -1057,7 +1087,7 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
             lines = [f"Found {len(page)} match(es):"]
             for r in page:
                 src = f"  @{r.get('source_label','')}" if r.get('source_label') else ''
-                lines.append(f"  {r['module_name']}:{r['line']}{src}")
+                lines.append(f"  {r['module_name']}:{r['line']}{src}{library_suffix(r)}")
                 for ctx_line in r['context'].splitlines():
                     lines.append(f"    {ctx_line}")
             if has_more:
