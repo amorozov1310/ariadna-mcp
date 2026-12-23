@@ -11,17 +11,32 @@
         Описание.Версия = "3.1.10.100";
         ...
 
-Отсюда — имя и версия. Состав библиотеки — рекурсивный состав её корневой
-подсистемы (subsystem_content): подсистема верхнего уровня с тем же именем,
-что у библиотеки, а если такой нет — единственная подсистема верхнего
-уровня, в составе дерева которой лежит модуль регистрации.
+Имя и версия вычисляются без выполнения кода (_evaluate): строковый литерал;
+локальная переменная, которой выше присвоен литерал; вызов функции общего
+модуля или того же модуля, все «Возврат» которой дают один литерал (один
+уровень, внутри функции — литерал или переменная); у имени — ещё ведущий
+литерал конкатенации («"X" + ?(…)»). Невычисленная версия остаётся пустой,
+выражение сохраняется (version_expr) и показывается в статусе.
 
-Основная конфигурация отличается от библиотеки так (любой признак):
-  - имя или версия присвоены из метаданных (Метаданные.Имя / .Версия);
-  - имя совпадает с именем конфигурации (Configuration.xml);
-  - версия совпадает с версией конфигурации — по правилам стандартных подсистем версия
-    основной конфигурации в ПриДобавленииПодсистемы равна Метаданные.Версия,
-    иначе обновление не завершится.
+Основная конфигурация — только регистрация, одно из имён которой совпадает
+с именем конфигурации (Configuration.xml), или берущая Метаданные.Имя /
+Метаданные.Версия. Остальные — библиотеки, в том числе с версией, равной
+версии конфигурации (встроенные библиотеки самой линейки).
+
+Корневая подсистема библиотеки (root_source — как найдена):
+  - 'name' — подсистема любого уровня, чьё имя по основам слов совпадает с
+    именем библиотеки («БиблиотекаРаспознаванияДокументов» ↔
+    «РаспознаваниеДокументов»; служебные слова «Библиотека», «Интеграции»,
+    «Подсистемы» не учитываются), в дереве которой лежит модуль регистрации;
+    из нескольких — самая верхняя;
+  - 'module' — подсистема, в составе которой лежит модуль регистрации.
+    Подсистемы-сборники (в составе модули регистрации нескольких библиотек)
+    пропускаются; от служебной подсистемы (БазоваяФункциональность…,
+    ВнешнийИнтерфейс, Служебные…) поднимаемся к родителю, пока в его дереве
+    нет модулей регистрации других библиотек.
+Корни двух библиотек совпали — у обеих пометка «состав общий с …».
+Состав — рекурсивный состав корня без поддеревьев, которые сами — корни
+других библиотек (ВетИС внутри ГосИС принадлежит своей библиотеке).
 
 Модули *Переопределяемый в составе библиотеки — «точка переопределения»
 (role='override'): по смыслу это прикладной код, фильтр library=none их
@@ -29,7 +44,7 @@
 по префиксам имён ничего не угадывается.
 
 Таблицы libraries и object_library пересчитываются целиком после каждой
-переиндексации (refresh_libraries) — это несколько запросов, без разбора
+переиндексации (refresh_libraries) — несколько запросов, без разбора
 выгрузки.
 """
 
@@ -46,8 +61,16 @@ logger = logging.getLogger('ariadna')
 REGISTRATION_PROCEDURES = ('придобавленииподсистемы', 'onaddsubsystem')
 # Префикс имени модуля регистрации; остаток — краткое имя библиотеки.
 UPDATE_MODULE_PREFIXES = ('обновлениеинформационнойбазы', 'infobaseupdate')
+# Окончания имени модуля регистрации, не входящие в краткое имя.
+UPDATE_MODULE_SUFFIXES = ('служебный', 'internal')
 # Модули-точки переопределения.
 OVERRIDE_MARKERS = ('переопределяем', 'overridable')
+# Служебные подсистемы внутри корня библиотеки: от них поднимаемся к родителю.
+SERVICE_SUBSYSTEMS = ('базоваяфункциональность', 'внешнийинтерфейс', 'служебн', 'core', 'internal')
+# Слова имени, не различающие библиотеки (при сравнении с именем подсистемы).
+NAME_NOISE = {'библиотека', 'библиотеки', 'интеграции', 'интеграция', 'с', '1', '1с', 'подсистемы',
+              'library', 'integration', 'subsystems'}
+STEM = 6
 
 ROLE_LIBRARY = 'library'
 ROLE_OVERRIDE = 'override'
@@ -60,17 +83,22 @@ _NAME_PROPS = ('имя', 'name')
 _VERSION_PROPS = ('версия', 'version')
 _META_NAME = ('метаданные.имя', 'metadata.name')
 _META_VERSION = ('метаданные.версия', 'metadata.version')
-_ASSIGN = re.compile(r'^\s*([\w]+)\s*\.\s*(\w+)\s*=\s*(.+?)\s*$', re.S)
+_ASSIGN = re.compile(r'(?:^|\n)\s*([\w]+(?:\s*\.\s*\w+)?)\s*=\s*([^\n=][\s\S]*)$')
 _STRING = re.compile(r'^"((?:[^"]|"")*)"$')
+_LEADING_STRING = re.compile(r'^"((?:[^"]|"")*)"\s*\+')
+_CALL = re.compile(r'^(?:(\w+)\s*\.\s*)?(\w+)\s*\(([^()]*)\)$')
+_IDENT = re.compile(r'^\w+$')
+_RETURN = re.compile(r'(?:^|\n)\s*(?:возврат|return)\s+([\s\S]+)$', re.I)
+_WORDS = re.compile(r'[A-ZА-ЯЁ]?[a-zа-яё]+|[A-ZА-ЯЁ]+(?![a-zа-яё])|\d+')
 
 
 @dataclass
 class Registration:
-    """Что присвоено в ПриДобавленииПодсистемы."""
-    name: str = ''
-    version: str = ''
-    name_from_metadata: bool = False
-    version_from_metadata: bool = False
+    """Что присвоено в ПриДобавленииПодсистемы: выражения имени и версии (все
+    присваивания по порядку) и присваивания процедуры — для переменных."""
+    names: list[str] = field(default_factory=list)
+    versions: list[str] = field(default_factory=list)
+    assigns: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -90,6 +118,10 @@ class LibraryFilter:
                 f"AND ol_f.library_cf IN ({marks}))", list(self.names_cf))
 
 
+# ============================================
+# РАЗБОР И ВЫЧИСЛЕНИЕ БЕЗ ВЫПОЛНЕНИЯ КОДА
+# ============================================
+
 def _strip_comment(line: str) -> str:
     """Строка без комментария `//` (вне строковых литералов)."""
     in_string = False
@@ -104,6 +136,47 @@ def _strip_comment(line: str) -> str:
     return line
 
 
+def _statements(body: str) -> list[str]:
+    """Операторы тела (без комментариев), разделённые «;» вне строк."""
+    text = '\n'.join(_strip_comment(line) for line in body.splitlines())
+    out, cur, in_string = [], [], False
+    for ch in text:
+        if ch == '"':
+            in_string = not in_string
+        if ch == ';' and not in_string:
+            out.append(''.join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append(''.join(cur))
+    return out
+
+
+def _assignments(body: str) -> list[tuple[str, str]]:
+    """(цель, выражение) присваиваний по порядку; цель — «Описание.Имя» или
+    «Переменная» без пробелов. Присваивание ищется с начала строки внутри
+    оператора: «Если … Тогда\\n Описание.Имя = "X"» тоже даёт присваивание."""
+    found = []
+    for statement in _statements(body):
+        m = _ASSIGN.search(statement)
+        if m:
+            target = re.sub(r'\s+', '', m.group(1))
+            if target.casefold() in ('если', 'if', 'иначеесли', 'elsif'):
+                continue
+            found.append((target, ' '.join(m.group(2).split())))
+    return found
+
+
+def _returns(body: str) -> list[str]:
+    """Выражения всех «Возврат …» тела."""
+    found = []
+    for statement in _statements(body):
+        m = _RETURN.search(statement)
+        if m:
+            found.append(' '.join(m.group(1).split()))
+    return found
+
+
 def _param_name(params: str) -> str:
     """Имя первого параметра процедуры: «Знач Описание = Неопределено» → Описание."""
     first = (params or '').split(',')[0].split('=')[0].split()
@@ -113,33 +186,57 @@ def _param_name(params: str) -> str:
 
 
 def parse_registration(body: str, param: str = 'Описание') -> Registration | None:
-    """Имя и версия из тела ПриДобавленииПодсистемы; None — имя не присвоено.
-    Берётся первое присваивание каждого свойства."""
-    text = '\n'.join(_strip_comment(line) for line in body.splitlines())
+    """Выражения имени и версии из тела ПриДобавленииПодсистемы; None — имя
+    не присваивается."""
     param_cf = param.casefold()
-    reg = Registration()
-    seen_name = seen_version = False
-    for statement in text.split(';'):
-        m = _ASSIGN.match(statement.strip().splitlines()[-1] if statement.strip() else '')
-        if not m or m.group(1).casefold() != param_cf:
+    reg = Registration(assigns=_assignments(body))
+    for target, value in reg.assigns:
+        obj, _, prop = target.casefold().partition('.')
+        if obj != param_cf:
             continue
-        prop, value = m.group(2).casefold(), ' '.join(m.group(3).split())
-        literal = _STRING.match(value)
-        # Учитывается только распознанное значение: «Если Описание.Имя = "X" Тогда»
-        # или выражение не делают свойство «уже присвоенным».
-        if prop in _NAME_PROPS and not seen_name:
-            if literal:
-                reg.name, seen_name = literal.group(1).replace('""', '"').strip(), True
-            elif value.casefold() in _META_NAME:
-                reg.name_from_metadata = seen_name = True
-        elif prop in _VERSION_PROPS and not seen_version:
-            if literal:
-                reg.version, seen_version = literal.group(1).replace('""', '"').strip(), True
-            elif value.casefold() in _META_VERSION:
-                reg.version_from_metadata = seen_version = True
-    if not reg.name and not reg.name_from_metadata:
-        return None
-    return reg
+        if prop in _NAME_PROPS:
+            reg.names.append(value)
+        elif prop in _VERSION_PROPS:
+            reg.versions.append(value)
+    return reg if reg.names else None
+
+
+def _literal(value: str) -> str:
+    return value.replace('""', '"').strip()
+
+
+def _evaluate(expr: str, assigns: list[tuple[str, str]], resolve_call=None,
+              allow_prefix: bool = False) -> tuple[str | None, str]:
+    """Значение выражения без выполнения кода → (значение | None, как получено):
+    'literal', 'variable', 'call', 'prefix', 'metadata' (значение None — берёт
+    вызывающий из Configuration.xml) или 'expr' (не вычислено).
+    resolve_call(модуль | None, функция) → [(выражение Возврат, присваивания функции)]
+    или None; внутри функции вызовы не раскрываются (один уровень)."""
+    e = ' '.join(expr.split())
+    lit = _STRING.match(e)
+    if lit:
+        return _literal(lit.group(1)), 'literal'
+    if e.casefold().replace(' ', '') in _META_NAME + _META_VERSION:
+        return None, 'metadata'
+    if _IDENT.match(e):
+        for target, value in reversed(assigns):
+            if target.casefold() == e.casefold():
+                lit = _STRING.match(value)
+                return (_literal(lit.group(1)), 'variable') if lit else (None, 'expr')
+        return None, 'expr'
+    call = _CALL.match(e)
+    if call and resolve_call is not None:
+        bodies = resolve_call(call.group(1), call.group(2))
+        if bodies:
+            values = {_evaluate(ret, fn_assigns)[0] for ret, fn_assigns in bodies}
+            if len(values) == 1 and None not in values:
+                return values.pop(), 'call'
+        return None, 'expr'
+    if allow_prefix:
+        lead = _LEADING_STRING.match(e)
+        if lead:
+            return _literal(lead.group(1)), 'prefix'
+    return None, 'expr'
 
 
 def _short_module_name(module_name: str) -> str:
@@ -152,13 +249,12 @@ def _short_library_name(module_short: str) -> str:
     cf = module_short.casefold()
     for prefix in UPDATE_MODULE_PREFIXES:
         if cf.startswith(prefix) and len(cf) > len(prefix):
-            return module_short[len(prefix):]
+            short = module_short[len(prefix):]
+            for tail in UPDATE_MODULE_SUFFIXES:
+                if short.casefold().endswith(tail) and len(short) > len(tail):
+                    short = short[:-len(tail)]
+            return short
     return ''
-
-
-def _top_level(full_name: str) -> str:
-    """«Подсистема.А.Подсистемы.Б» → «Подсистема.А»."""
-    return '.'.join(full_name.split('.')[:2])
 
 
 def _content_cf(content_name: str) -> str:
@@ -176,8 +272,39 @@ def _is_override(kind: str, name: str) -> bool:
     return any(marker in cf for marker in OVERRIDE_MARKERS)
 
 
-def _registrations(conn, source_id: str) -> list[tuple[str, int | None, Registration]]:
-    """(имя модуля, object_id модуля, регистрация) по общим модулям источника."""
+def _stems(name: str) -> frozenset[str]:
+    """Основы слов имени (CamelCase) без служебных: для сравнения имени
+    библиотеки с именем подсистемы."""
+    words = [w.casefold() for w in _WORDS.findall(name)]
+    return frozenset(w[:STEM] for w in words if w not in NAME_NOISE)
+
+
+def _module_text(conn, module_id: int) -> list[str] | None:
+    blob = conn.execute("SELECT content FROM module_text WHERE module_id = ?", (module_id,)).fetchone()
+    return zlib.decompress(blob[0]).decode('utf-8').split('\n') if blob else None
+
+
+def _procedure_body(conn, source_id: str, module_name_cf: str, procedure_cf: str) -> str | None:
+    row = conn.execute(
+        """SELECT m.id, p.start_line, p.end_line FROM procedures p JOIN modules m ON m.id = p.module_id
+           WHERE m.source_id = ? AND m.name_cf = ? AND p.name_cf = ?""",
+        (source_id, module_name_cf, procedure_cf)).fetchone()
+    if row is None:
+        return None
+    lines = _module_text(conn, row[0])
+    return '\n'.join(lines[max(0, row[1] - 1):row[2]]) if lines else None
+
+
+@dataclass
+class _Found:
+    """Регистрация в общем модуле источника."""
+    module_name: str
+    module_object_id: int | None
+    reg: Registration
+    resolve_call: object
+
+
+def _registrations(conn, source_id: str) -> list[_Found]:
     marks = ','.join('?' * len(REGISTRATION_PROCEDURES))
     rows = conn.execute(
         f"""SELECT m.id, m.name, m.object_id, p.start_line, p.end_line, p.params
@@ -185,21 +312,33 @@ def _registrations(conn, source_id: str) -> list[tuple[str, int | None, Registra
             WHERE m.source_id = ? AND m.name_cf LIKE 'общиймодуль.%' AND p.name_cf IN ({marks})
             ORDER BY m.name""", [source_id, *REGISTRATION_PROCEDURES]).fetchall()
     found = []
-    for r in rows:
-        blob = conn.execute("SELECT content FROM module_text WHERE module_id = ?", (r[0],)).fetchone()
-        if blob is None:
+    for module_id, module_name, object_id, start, end, params in rows:
+        lines = _module_text(conn, module_id)
+        if lines is None:
             continue
-        lines = zlib.decompress(blob[0]).decode('utf-8').split('\n')
-        body = '\n'.join(lines[max(0, r[3] - 1):r[4]])
-        reg = parse_registration(body, _param_name(r[5]))
-        if reg is not None:
-            found.append((r[1], r[2], reg))
+        reg = parse_registration('\n'.join(lines[max(0, start - 1):end]), _param_name(params))
+        if reg is None:
+            continue
+
+        def resolve_call(module, function, _own=module_name.casefold()):
+            target = f'общиймодуль.{module}.модуль'.casefold() if module else _own
+            body = _procedure_body(conn, source_id, target, function.casefold())
+            if body is None:
+                return None
+            fn_assigns = _assignments(body)
+            return [(ret, fn_assigns) for ret in _returns(body)]
+        found.append(_Found(module_name, object_id, reg, resolve_call))
     return found
 
+
+# ============================================
+# ПЕРЕСЧЁТ
+# ============================================
 
 def refresh_libraries(conn) -> dict[str, list[dict]]:
     """Пересчитать libraries и object_library по всем источникам индекса.
     Возвращает {source_id: [библиотеки]} — для лога. Коммит — за вызывающим."""
+    _ensure_tables(conn)
     conn.execute("DELETE FROM object_library")
     conn.execute("DELETE FROM libraries")
     result: dict[str, list[dict]] = {}
@@ -209,10 +348,159 @@ def refresh_libraries(conn) -> dict[str, list[dict]]:
     return result
 
 
+def _ensure_tables(conn) -> None:
+    """Таблицы библиотек прежнего вида (индекс, собранный до правки схемы) —
+    пересоздать: данные в них производные."""
+    from .db import LIBRARY_SCHEMA_SQL
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(libraries)")}
+    if columns and not {'version_expr', 'root_source', 'root_note'} <= columns:
+        conn.execute("DROP TABLE IF EXISTS object_library")
+        conn.execute("DROP TABLE IF EXISTS libraries")
+    sql = '\n'.join(line for line in LIBRARY_SCHEMA_SQL.splitlines() if not line.lstrip().startswith('--'))
+    for statement in sql.split(';'):
+        if statement.strip():
+            conn.execute(statement)
+
+
+def _identify(found: _Found, config_name: str, config_version: str) -> dict | None:
+    """Имя, версия и вид одной регистрации."""
+    reg = found.reg
+    names, from_metadata = [], False
+    for expr in reg.names:
+        value, how = _evaluate(expr, reg.assigns, found.resolve_call, allow_prefix=True)
+        if how == 'metadata':
+            from_metadata = True
+        elif value:
+            names.append(value)
+    config_cf = config_name.casefold()
+    if config_name and any(n.casefold() == config_cf for n in names):
+        name, is_config = next(n for n in names if n.casefold() == config_cf), True
+    elif from_metadata:
+        name, is_config = config_name, True
+    elif names:
+        name, is_config = names[0], False
+    else:
+        return None
+    version, version_expr = '', ''
+    if reg.versions:
+        value, how = _evaluate(reg.versions[0], reg.assigns, found.resolve_call)
+        if how == 'metadata':
+            version, is_config = config_version, True
+        elif value:
+            version = value
+        else:
+            version_expr = reg.versions[0][:120]
+    if not name:
+        return None
+    return {'name': name, 'name_cf': name.casefold(), 'version': version,
+            'version_expr': version_expr,
+            'kind': KIND_CONFIGURATION if is_config else KIND_LIBRARY,
+            'short_name': _short_library_name(_short_module_name(found.module_name)),
+            'module_name': found.module_name, 'module_object_id': found.module_object_id,
+            'module_cf': f'общиймодуль.{_short_module_name(found.module_name)}'.casefold(),
+            'subsystem': '', 'root_source': '', 'root_note': '', 'members': 0, 'overrides': 0}
+
+
+class _Tree:
+    """Подсистемы источника: имена, родители, состав, модули регистрации в поддеревьях."""
+
+    def __init__(self, subsystems: dict[int, str], content: dict[int, list[str]],
+                 registration_modules: set[str]):
+        self.full = subsystems
+        self.content = content
+        by_cf = {full.casefold(): sid for sid, full in subsystems.items()}
+        self.parent: dict[int, int | None] = {}
+        self.children: dict[int, list[int]] = {}
+        for sid, full in subsystems.items():
+            parts = full.split('.')
+            parent = by_cf.get('.'.join(parts[:-2]).casefold()) if len(parts) > 2 else None
+            self.parent[sid] = parent
+            if parent is not None:
+                self.children.setdefault(parent, []).append(sid)
+        self.regs_direct = {sid: {c for c in content.get(sid, ()) if c in registration_modules}
+                            for sid in subsystems}
+        self._regs_tree: dict[int, set[str]] = {}
+
+    def ancestors(self, sid: int) -> list[int]:
+        out, cur = [], self.parent.get(sid)
+        while cur is not None:
+            out.append(cur)
+            cur = self.parent.get(cur)
+        return out
+
+    def in_service_folder(self, sid: int) -> bool:
+        return any(self.name(a).casefold().startswith('служебн') for a in self.ancestors(sid))
+
+    def name(self, sid: int) -> str:
+        return self.full[sid].rsplit('.', 1)[-1]
+
+    def depth(self, sid: int) -> int:
+        return self.full[sid].count('.')
+
+    def subtree(self, sid: int) -> list[int]:
+        out, stack = [], [sid]
+        while stack:
+            cur = stack.pop()
+            out.append(cur)
+            stack.extend(self.children.get(cur, ()))
+        return out
+
+    def regs_tree(self, sid: int) -> set[str]:
+        if sid not in self._regs_tree:
+            found = set()
+            for cur in self.subtree(sid):
+                found |= self.regs_direct[cur]
+            self._regs_tree[sid] = found
+        return self._regs_tree[sid]
+
+
+def _root_by_name(lib: dict, tree: _Tree) -> int | None:
+    stems = _stems(lib['name'])
+    if not stems:
+        return None
+    hits = [sid for sid in tree.full
+            if _stems(tree.name(sid)) == stems and lib['module_cf'] in tree.regs_tree(sid)]
+    return min(hits, key=tree.depth) if hits else None
+
+
+def _root_by_module(lib: dict, tree: _Tree) -> int | None:
+    # Подсистема-сборник (модули регистрации нескольких библиотек) или папка
+    # внутри «Служебных…» — группировка, а не корень библиотеки.
+    containers = [sid for sid, regs in tree.regs_direct.items()
+                  if lib['module_cf'] in regs and len(regs) == 1 and not tree.in_service_folder(sid)]
+    roots = set()
+    for sid in containers:
+        cur = sid
+        while (any(tree.name(cur).casefold().startswith(w) for w in SERVICE_SUBSYSTEMS)
+               and tree.parent.get(cur) is not None
+               and tree.regs_tree(tree.parent[cur]) <= {lib['module_cf']}):
+            cur = tree.parent[cur]
+        # Служебная подсистема, выше которой лежат другие библиотеки, — всё
+        # равно корень: её состав и есть состав библиотеки.
+        roots.add(cur)
+    if len(roots) > 1:
+        # Несколько мест: оставить те, где нет чужих модулей регистрации.
+        clean = {sid for sid in roots if tree.regs_tree(sid) <= {lib['module_cf']}}
+        roots = clean if clean else roots
+    return roots.pop() if len(roots) == 1 else None
+
+
 def _refresh_source(conn, source_id: str, config_name: str, config_version: str) -> list[dict]:
-    regs = _registrations(conn, source_id)
-    if not regs:
+    libraries: list[dict] = []
+    seen: set[str] = set()
+    for found in _registrations(conn, source_id):
+        lib = _identify(found, config_name, config_version)
+        if lib is None:
+            continue
+        if lib['name_cf'] in seen:
+            logger.warning('Источник %s: подсистема «%s» зарегистрирована повторно (%s) — '
+                           'учтена первая регистрация', source_id, lib['name'], found.module_name)
+            continue
+        seen.add(lib['name_cf'])
+        libraries.append(lib)
+    if not libraries:
         return []
+
     objects: dict[str, tuple[int, str, str]] = {}
     subsystems: dict[int, str] = {}
     for oid, full_name, kind, name in conn.execute(
@@ -225,72 +513,71 @@ def _refresh_source(conn, source_id: str, config_name: str, config_version: str)
             """SELECT c.subsystem_id, c.content_name FROM subsystem_content c
                JOIN metadata_objects o ON o.id = c.subsystem_id WHERE o.source_id = ?""", (source_id,)):
         content.setdefault(sub_id, []).append(_content_cf(item))
-    top_level = {full.split('.', 1)[1].casefold(): full for full in subsystems.values()
-                 if full.count('.') == 1}
+    tree = _Tree(subsystems, content, {lib['module_cf'] for lib in libraries})
 
-    libraries: list[dict] = []
-    seen: set[str] = set()
-    for module_name, module_object_id, reg in regs:
-        module_short = _short_module_name(module_name)
-        name = reg.name or config_name
-        version = reg.version or (config_version if reg.version_from_metadata else '')
-        name_cf = name.casefold()
-        if not name or name_cf in seen:
-            if name:
-                logger.warning('Источник %s: подсистема «%s» зарегистрирована повторно (%s) — '
-                               'учтена первая регистрация', source_id, name, module_name)
+    roots: dict[str, int] = {}
+    for lib in libraries:
+        if lib['kind'] != KIND_LIBRARY:
             continue
-        seen.add(name_cf)
-        is_config = (reg.name_from_metadata or reg.version_from_metadata
-                     or (config_name and name_cf == config_name.casefold())
-                     or (bool(version) and version == config_version))
-        lib = {'source_id': source_id, 'name': name, 'name_cf': name_cf,
-               'short_name': _short_library_name(module_short), 'version': version,
-               'kind': KIND_CONFIGURATION if is_config else KIND_LIBRARY,
-               'subsystem': '', 'module_name': module_name, 'members': 0, 'overrides': 0}
-        if not is_config:
-            root = top_level.get(name_cf)
-            if root is None:
-                # Корневая подсистема названа иначе, чем библиотека: та
-                # подсистема верхнего уровня, в чьём дереве лежит модуль регистрации.
-                module_cf = f'общиймодуль.{module_short}'.casefold()
-                roots = {_top_level(subsystems[sid]) for sid, items in content.items()
-                         if sid in subsystems and module_cf in items}
-                root = roots.pop() if len(roots) == 1 else None
-            if root:
-                lib['subsystem'] = root
-                _store_members(conn, lib, root, subsystems, content, objects, module_object_id)
-            elif module_object_id is not None:
-                # Без корневой подсистемы известен хотя бы модуль регистрации.
-                conn.execute("INSERT OR IGNORE INTO object_library (object_id, library_cf, role) "
-                             "VALUES (?, ?, ?)", (module_object_id, name_cf, ROLE_LIBRARY))
-                lib['members'] = 1
+        root = _root_by_name(lib, tree)
+        lib['root_source'] = 'name' if root is not None else ''
+        if root is None:
+            root = _root_by_module(lib, tree)
+            lib['root_source'] = 'module' if root is not None else ''
+        if root is not None:
+            roots[lib['name_cf']] = root
+            lib['subsystem'] = subsystems[root]
+
+    by_root: dict[int, list[dict]] = {}
+    for lib in libraries:
+        if lib['name_cf'] in roots:
+            by_root.setdefault(roots[lib['name_cf']], []).append(lib)
+    for root, libs in by_root.items():
+        outer = [other['name'] for a in tree.ancestors(root) for other in by_root.get(a, ())]
+        for lib in libs:
+            shared = [other['name'] for other in libs if other is not lib]
+            notes = ([f"состав общий с {', '.join(shared)}"] if shared else []) + \
+                    ([f"внутри корня {', '.join(outer)}"] if outer else [])
+            lib['root_note'] = '; '.join(notes)
+
+    for lib in libraries:
+        if lib['kind'] != KIND_LIBRARY:
+            pass
+        elif lib['name_cf'] in roots:
+            root = roots[lib['name_cf']]
+            # Поддеревья, которые сами — корни других библиотек, принадлежат им.
+            foreign = {sid for name_cf, sid in roots.items() if name_cf != lib['name_cf'] and sid != root}
+            _store_members(conn, lib, root, tree, objects, foreign)
+        elif lib['module_object_id'] is not None:
+            # Без корневой подсистемы известен хотя бы модуль регистрации.
+            conn.execute("INSERT OR IGNORE INTO object_library (object_id, library_cf, role) "
+                         "VALUES (?, ?, ?)", (lib['module_object_id'], lib['name_cf'], ROLE_LIBRARY))
+            lib['members'] = 1
         conn.execute(
-            """INSERT INTO libraries (source_id, name, name_cf, short_name, version, kind,
-                                      subsystem, module_name)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (source_id, name, name_cf, lib['short_name'], version, lib['kind'],
-             lib['subsystem'], module_name))
-        libraries.append(lib)
+            """INSERT INTO libraries (source_id, name, name_cf, short_name, version, version_expr,
+                                      kind, subsystem, root_source, root_note, module_name)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (source_id, lib['name'], lib['name_cf'], lib['short_name'], lib['version'],
+             lib['version_expr'], lib['kind'], lib['subsystem'], lib['root_source'],
+             lib['root_note'], lib['module_name']))
     return libraries
 
 
-def _store_members(conn, lib: dict, root: str, subsystems: dict[int, str],
-                   content: dict[int, list[str]], objects: dict[str, tuple[int, str, str]],
-                   module_object_id: int | None) -> None:
-    root_cf = root.casefold()
-    tree = [sid for sid, full in subsystems.items()
-            if full.casefold() == root_cf or full.casefold().startswith(root_cf + '.')]
-    members: dict[int, str] = {sid: ROLE_LIBRARY for sid in tree}
-    for sid in tree:
-        for item_cf in content.get(sid, ()):
+def _store_members(conn, lib: dict, root: int, tree: _Tree,
+                   objects: dict[str, tuple[int, str, str]], foreign: set[int]) -> None:
+    members: dict[int, str] = {}
+    stack = [root]
+    while stack:
+        sid = stack.pop()
+        members[sid] = ROLE_LIBRARY
+        for item_cf in tree.content.get(sid, ()):
             hit = objects.get(item_cf)
-            if hit is None:
-                continue
-            oid, kind, name = hit
-            members[oid] = ROLE_OVERRIDE if _is_override(kind, name) else ROLE_LIBRARY
-    if module_object_id is not None:
-        members.setdefault(module_object_id, ROLE_LIBRARY)
+            if hit is not None:
+                oid, kind, name = hit
+                members[oid] = ROLE_OVERRIDE if _is_override(kind, name) else ROLE_LIBRARY
+        stack.extend(child for child in tree.children.get(sid, ()) if child not in foreign)
+    if lib['module_object_id'] is not None:
+        members.setdefault(lib['module_object_id'], ROLE_LIBRARY)
     conn.executemany(
         "INSERT OR REPLACE INTO object_library (object_id, library_cf, role) VALUES (?, ?, ?)",
         [(oid, lib['name_cf'], role) for oid, role in members.items()])
@@ -314,7 +601,8 @@ def list_libraries(conn, source_id: str | None = None) -> list[dict]:
                             (SELECT COUNT(*) FROM object_library ol
                              JOIN metadata_objects o ON o.id = ol.object_id
                              WHERE ol.library_cf = l.name_cf AND o.source_id = l.source_id
-                               AND ol.role = '{ROLE_OVERRIDE}') AS overrides
+                               AND ol.role = '{ROLE_OVERRIDE}') AS overrides,
+                       (SELECT s.config_version FROM sources s WHERE s.id = l.source_id) AS config_version
                 FROM libraries l {where}
                 ORDER BY l.source_id, l.kind = '{KIND_LIBRARY}', l.name""", params).fetchall()
     except Exception:
@@ -334,13 +622,20 @@ def format_library(lib: dict) -> str:
     head = lib['name'] + (f" {lib['version']}" if lib.get('version') else '')
     if lib.get('short_name'):
         head = f"{lib['short_name']} = {head}"
+    if not lib.get('version') and lib.get('version_expr'):
+        head += f" (версия не вычислена: {lib['version_expr']})"
     if lib['kind'] == KIND_CONFIGURATION:
         return f"{head} (основная конфигурация)"
     details = []
+    if lib.get('version') and lib['version'] == lib.get('config_version'):
+        details.append('версия совпадает с конфигурацией')
     if lib.get('subsystem'):
-        details.append(f"подсистема {lib['subsystem']}")
+        details.append(f"подсистема {lib['subsystem']}"
+                       + (' (по модулю регистрации)' if lib.get('root_source') == 'module' else ''))
     else:
         details.append('корневая подсистема не найдена')
+    if lib.get('root_note'):
+        details.append(lib['root_note'])
     details.append(f"объектов {lib.get('members', 0)}")
     if lib.get('overrides'):
         details.append(f"переопределяемых {lib['overrides']}")

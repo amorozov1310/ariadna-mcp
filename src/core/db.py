@@ -408,19 +408,27 @@ CREATE TABLE IF NOT EXISTS card_modules (
     object_synonym TEXT DEFAULT '',
     card_format    INTEGER DEFAULT 0
 );
+"""
+
+LIBRARY_SCHEMA_SQL = """
 -- Встроенные библиотеки источника (src/core/libraries.py): что регистрирует
 -- процедура ПриДобавленииПодсистемы(Описание) общего модуля. kind —
 -- 'library' или 'configuration' (основная конфигурация регистрируется так же).
--- Пересчитываются целиком после каждой переиндексации.
+-- version_expr — выражение версии, если её не удалось вычислить; root_source —
+-- как найдена корневая подсистема ('name' | 'module'), root_note — пометка о
+-- корне, общем с другой библиотекой или вложенном в её корень. Пересчитываются целиком после каждой переиндексации.
 CREATE TABLE IF NOT EXISTS libraries (
-    source_id   TEXT NOT NULL,
-    name        TEXT NOT NULL,
-    name_cf     TEXT NOT NULL,
-    short_name  TEXT DEFAULT '',
-    version     TEXT DEFAULT '',
-    kind        TEXT NOT NULL DEFAULT 'library',
-    subsystem   TEXT DEFAULT '',
-    module_name TEXT DEFAULT '',
+    source_id    TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    name_cf      TEXT NOT NULL,
+    short_name   TEXT DEFAULT '',
+    version      TEXT DEFAULT '',
+    version_expr TEXT DEFAULT '',
+    kind         TEXT NOT NULL DEFAULT 'library',
+    subsystem    TEXT DEFAULT '',
+    root_source  TEXT DEFAULT '',
+    root_note  TEXT DEFAULT '',
+    module_name  TEXT DEFAULT '',
     PRIMARY KEY (source_id, name_cf)
 ) WITHOUT ROWID;
 -- Принадлежность объекта библиотеке (через рекурсивный состав её корневой
@@ -433,6 +441,8 @@ CREATE TABLE IF NOT EXISTS object_library (
     PRIMARY KEY (object_id, library_cf)
 ) WITHOUT ROWID;
 """
+SCHEMA_SQL += LIBRARY_SCHEMA_SQL
+
 
 
 class IndexRemovedError(sqlite3.OperationalError):

@@ -16,11 +16,21 @@
 			<CommonModule>ОбщегоНазначения</CommonModule>
 			<CommonModule>ОбщегоНазначенияПереопределяемый</CommonModule>
 			<CommonModule>ДемоСервис</CommonModule>
+			<CommonModule>ОбновлениеИнформационнойБазыДС</CommonModule>
+			<CommonModule>ОбновлениеИнформационнойБазыДУ</CommonModule>
+			<CommonModule>ОбновлениеИнформационнойБазыДМ</CommonModule>
+			<CommonModule>ДемоСемействоСервис</CommonModule>
+			<CommonModule>ДемоУчетСервер</CommonModule>
+			<CommonModule>ОбновлениеИнформационнойБазыДемоЛинейка</CommonModule>
+			<CommonModule>ЛинейкаОбщий</CommonModule>
 			<CommonModule>СкладСервер</CommonModule>
 			<Catalog>Пользователи</Catalog>
 			<Catalog>Склады</Catalog>
 			<Subsystem>СтандартныеПодсистемы</Subsystem>
 			<Subsystem>ДемоИнструменты</Subsystem>
+			<Subsystem>ДемоСемейство</Subsystem>
+			<Subsystem>ДемоЛинейкаПодсистемы</Subsystem>
+			<Subsystem>СлужебныеПодсистемы</Subsystem>
 			<Subsystem>Склад</Subsystem>
 		</ChildObjects>
 	</Configuration>

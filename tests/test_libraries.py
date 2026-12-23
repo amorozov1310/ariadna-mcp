@@ -7,8 +7,17 @@
     ОбщегоНазначенияПереопределяемый — точка переопределения);
   - библиотека БиблиотекаДемо, чья корневая подсистема названа иначе
     (ДемоИнструменты) — находится по модулю регистрации;
-  - основная конфигурация регистрируется под именем, отличным от имени в
-    Configuration.xml, — распознаётся по совпадению версии;
+  - основная конфигурация регистрирует два имени (Если/Иначе), одно из них —
+    имя из Configuration.xml;
+  - «семейство» ДемоСемейство: библиотека, найденная по основам слов имени
+    (БиблиотекаИнтеграцииДемоСемейство ↔ ДемоСемейство, версия — из локальной
+    переменной), и вложенные библиотеки: ДемоУчет (корень — по модулю
+    регистрации, версия — функция того же модуля) и ДемоМаркировка (версию не
+    вычислить без выполнения кода);
+  - ДемоЛинейкаБазовая — библиотека с версией конфигурации (имя — ведущий
+    литерал конкатенации), её модуль ещё и в подсистеме-сборнике
+    СлужебныеПодсистемы.ОбъектыДемо;
+  - БиблиотекаДемо берёт версию из функции другого общего модуля;
   - прикладные объекты (Справочник.Склады, ОбщийМодуль.СкладСервер);
   - Справочник.Пользователи входит в обе библиотеки и в прикладную подсистему.
 """
@@ -23,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import pytest
 
 from fixture_zip import zip_dir
-from src.core.libraries import parse_registration
+from src.core.libraries import _assignments, _evaluate, _returns, parse_registration
 from src.core.project_manager import ProjectManager
 from src.mcp_server import semantic_search
 from src.mcp_server.tools import execute_tool, semantic_search_payload
@@ -56,26 +65,55 @@ def _libs(pm) -> dict[str, dict]:
 
 # ---------- разбор ПриДобавленииПодсистемы ----------
 
+def _value(body: str, param: str = 'Описание', calls: dict | None = None, what: str = 'names'):
+    reg = parse_registration(body, param)
+    calls = calls or {}
+
+    def resolve_call(module, function):
+        body = calls.get((module, function))
+        return None if body is None else [(ret, _assignments(body)) for ret in _returns(body)]
+    return _evaluate(getattr(reg, what)[0], reg.assigns, resolve_call, allow_prefix=(what == 'names'))
+
+
 def test_parse_registration_takes_literals_and_skips_comments():
-    reg = parse_registration('''Процедура ПриДобавленииПодсистемы(Описание) Экспорт
+    body = '''Процедура ПриДобавленииПодсистемы(Описание) Экспорт
         // Описание.Имя = "Закомментировано";
         Если Описание.Имя = "Сравнение" Тогда КонецЕсли;
         Описание.Имя    = "СтандартныеПодсистемы"; // хвост
         Описание.Версия = "3.1.10.100";
-    КонецПроцедуры''')
-    assert (reg.name, reg.version) == ('СтандартныеПодсистемы', '3.1.10.100')
-    assert not reg.name_from_metadata and not reg.version_from_metadata
+    КонецПроцедуры'''
+    assert _value(body) == ('СтандартныеПодсистемы', 'literal')
+    assert _value(body, what='versions') == ('3.1.10.100', 'literal')
 
 
 def test_parse_registration_metadata_expressions_and_param_name():
-    reg = parse_registration('Сведения.Имя = Метаданные.Имя;\nСведения.Версия = Метаданные.Версия;',
-                             param='Сведения')
-    assert reg.name_from_metadata and reg.version_from_metadata
-    reg = parse_registration('Description.Name = "StandardSubsystems";\nDescription.Version = "3.1.10.1";',
-                             param='Description')
-    assert (reg.name, reg.version) == ('StandardSubsystems', '3.1.10.1')
+    body = 'Сведения.Имя = Метаданные.Имя;\nСведения.Версия = Метаданные.Версия;'
+    assert _value(body, 'Сведения') == (None, 'metadata')
+    assert _value(body, 'Сведения', what='versions') == (None, 'metadata')
+    body = 'Description.Name = "StandardSubsystems";\nDescription.Version = "3.1.10.1";'
+    assert _value(body, 'Description') == ('StandardSubsystems', 'literal')
     # Чужая переменная и отсутствие имени — не регистрация.
     assert parse_registration('Другое.Имя = "X";') is None
+
+
+def test_version_from_variable_call_and_unresolved():
+    body = 'Версия = "1.2.3.4";\nОписание.Имя = "X";\nОписание.Версия = Версия;'
+    assert _value(body, what='versions') == ('1.2.3.4', 'variable')
+    calls = {('Сервис', 'ВерсияБиблиотеки'): 'Функция ВерсияБиблиотеки() Экспорт\n\tВозврат "2.0.1.1";\nКонецФункции',
+             (None, 'Своя'): 'Функция Своя()\n\tВ = "3.0.0.1";\n\tВозврат В;\nКонецФункции',
+             (None, 'Две'): 'Функция Две()\nЕсли А Тогда\nВозврат "1";\nКонецЕсли;\nВозврат "2";\nКонецФункции',
+             ('Сервис', 'Глубже'): 'Функция Глубже()\n\tВозврат ВерсияБиблиотеки();\nКонецФункции'}
+    def version(expr):
+        return _value(f'Описание.Имя = "X";\nОписание.Версия = {expr};', calls=calls, what='versions')
+    assert version('Сервис.ВерсияБиблиотеки()') == ('2.0.1.1', 'call')
+    assert version('Своя()') == ('3.0.0.1', 'call')
+    # Разные «Возврат», вложенный вызов (второй уровень), неизвестная функция — не вычисляются.
+    assert version('Две()') == (None, 'expr')
+    assert version('Сервис.Глубже()') == (None, 'expr')
+    assert version('Нет.Такой()') == (None, 'expr')
+    # Ведущий литерал конкатенации — только для имени.
+    assert _value('Описание.Имя = "Линейка" + ?(Б, "Базовая", "");') == ('Линейка', 'prefix')
+    assert version('"1." + "2"') == (None, 'expr')
 
 
 # ---------- определение библиотек при индексации ----------
@@ -84,15 +122,34 @@ def test_versions_and_kinds_detected(pm):
     libs = _libs(pm)
     ssl = libs['СтандартныеПодсистемы']
     assert (ssl['version'], ssl['kind'], ssl['short_name']) == ('3.1.10.100', 'library', 'СП')
-    assert ssl['subsystem'] == 'Подсистема.СтандартныеПодсистемы'
+    assert (ssl['subsystem'], ssl['root_source']) == ('Подсистема.СтандартныеПодсистемы', 'name')
     assert ssl['module_name'] == 'ОбщийМодуль.ОбновлениеИнформационнойБазыСП.Модуль'
     demo = libs['БиблиотекаДемо']
+    # Версия — из функции другого общего модуля; корень назван иначе — по модулю регистрации.
     assert (demo['version'], demo['kind'], demo['short_name']) == ('1.0.5.2', 'library', 'ДБ')
-    # Корневая подсистема названа иначе — найдена по модулю регистрации.
-    assert demo['subsystem'] == 'Подсистема.ДемоИнструменты'
-    # Основная конфигурация — по совпадению версии с Configuration.xml.
-    assert libs['ДемоКонфигурацияСклада']['kind'] == 'configuration'
-    assert libs['ДемоКонфигурацияСклада']['version'] == '2.0.1.1'
+    assert (demo['subsystem'], demo['root_source']) == ('Подсистема.ДемоИнструменты', 'module')
+    # Основная конфигурация — по имени из Configuration.xml (второе из двух присваиваний).
+    assert libs['ДемоСБиблиотеками']['kind'] == 'configuration'
+    assert libs['ДемоСБиблиотеками']['version'] == '2.0.1.1'
+    assert 'ДемоКонфигурацияСклада' not in libs
+
+
+def test_library_family_roots_and_versions(pm):
+    libs = _libs(pm)
+    family = libs['БиблиотекаИнтеграцииДемоСемейство']
+    assert (family['version'], family['subsystem'], family['root_source']) == (
+        '5.0.1.1', 'Подсистема.ДемоСемейство', 'name')
+    account = libs['БиблиотекаДемоУчета']
+    assert (account['version'], account['subsystem'], account['root_source']) == (
+        '2.2.0.1', 'Подсистема.ДемоСемейство.Подсистемы.ДемоУчет', 'module')
+    assert account['root_note'] == 'внутри корня БиблиотекаИнтеграцииДемоСемейство'
+    marking = libs['БиблиотекаДемоМаркировки']
+    assert (marking['version'], marking['version_expr']) == ('', 'ДемоСемействоСервис.ВерсияПодсистемы("7")')
+    assert marking['subsystem'] == 'Подсистема.ДемоСемейство.Подсистемы.ДемоМаркировка'
+    line = libs['ДемоЛинейкаБазовая']
+    # Версия = версии конфигурации, но имя другое — библиотека; сборник пропущен.
+    assert (line['kind'], line['version'], line['short_name']) == ('library', '2.0.1.1', 'ДемоЛинейка')
+    assert (line['subsystem'], line['root_source']) == ('Подсистема.ДемоЛинейкаПодсистемы', 'module')
 
 
 def _membership(pm) -> dict[str, set[tuple[str, str]]]:
@@ -116,15 +173,23 @@ def test_membership_recursive_override_and_multiple(pm):
     assert members['Справочник.Пользователи'] == {(ssl, 'library'), ('библиотекадемо', 'library')}
     # Прикладные объекты и модуль регистрации конфигурации — вне библиотек.
     for name in ('Справочник.Склады', 'ОбщийМодуль.СкладСервер',
-                 'ОбщийМодуль.ОбновлениеИнформационнойБазыДемо', 'Подсистема.Склад'):
+                 'ОбщийМодуль.ОбновлениеИнформационнойБазыДемо', 'Подсистема.Склад',
+                 'Подсистема.СлужебныеПодсистемы.Подсистемы.ОбъектыДемо'):
         assert name not in members
+    # Вложенные корни других библиотек вырезаны из состава внешней.
+    family = 'библиотекаинтеграциидемосемейство'
+    assert members['ОбщийМодуль.ДемоСемействоСервис'] == {(family, 'library')}
+    assert members['ОбщийМодуль.ДемоУчетСервер'] == {('библиотекадемоучета', 'library')}
+    assert members['Подсистема.ДемоСемейство.Подсистемы.ДемоМаркировка'] == {('библиотекадемомаркировки', 'library')}
 
 
 def test_libraries_recomputed_on_reindex(pm):
     before = _membership(pm)
     pm.reindex('p1')
     assert _membership(pm) == before
-    assert set(_libs(pm)) == {'СтандартныеПодсистемы', 'БиблиотекаДемо', 'ДемоКонфигурацияСклада'}
+    assert set(_libs(pm)) == {'СтандартныеПодсистемы', 'БиблиотекаДемо', 'ДемоСБиблиотеками',
+                              'БиблиотекаИнтеграцииДемоСемейство', 'БиблиотекаДемоУчета',
+                              'БиблиотекаДемоМаркировки', 'ДемоЛинейкаБазовая'}
 
 
 # ---------- выдача ----------
@@ -133,12 +198,19 @@ def test_index_status_and_list_sources_show_versions(pm):
     status = run(pm, 'get_index_status')
     assert 'СП = СтандартныеПодсистемы 3.1.10.100 (подсистема Подсистема.СтандартныеПодсистемы' in status
     assert 'переопределяемых 1' in status
-    assert 'ДемоКонфигурацияСклада 2.0.1.1 (основная конфигурация)' in status
+    assert 'Демо = ДемоСБиблиотеками 2.0.1.1 (основная конфигурация)' in status
+    assert ('ДемоЛинейка = ДемоЛинейкаБазовая 2.0.1.1 (версия совпадает с конфигурацией, '
+            'подсистема Подсистема.ДемоЛинейкаПодсистемы (по модулю регистрации)') in status
+    assert ('ДМ = БиблиотекаДемоМаркировки (версия не вычислена: ДемоСемействоСервис.ВерсияПодсистемы("7")) '
+            '(подсистема Подсистема.ДемоСемейство.Подсистемы.ДемоМаркировка, '
+            'внутри корня БиблиотекаИнтеграцииДемоСемейство') in status
     sources = run(pm, 'list_sources')
     lines = sources.splitlines()
     # Строка источника не изменилась (её разбирают клиенты), библиотеки — ниже.
     assert lines[1].startswith('  main — Main [main] ДемоСБиблиотеками 2.0.1.1')
-    assert lines[2] == '    libraries: БиблиотекаДемо 1.0.5.2 (ДБ); СтандартныеПодсистемы 3.1.10.100 (СП)'
+    assert lines[2] == ('    libraries: БиблиотекаДемо 1.0.5.2 (ДБ); БиблиотекаДемоМаркировки (ДМ); '
+                        'БиблиотекаДемоУчета 2.2.0.1 (ДУ); БиблиотекаИнтеграцииДемоСемейство 5.0.1.1 (ДС); '
+                        'ДемоЛинейкаБазовая 2.0.1.1 (ДемоЛинейка); СтандартныеПодсистемы 3.1.10.100 (СП)')
     assert ' — ' not in lines[2] and '[' not in lines[2]
 
 
@@ -190,7 +262,7 @@ def test_unknown_library_is_error_with_known_list(pm):
     assert text.startswith('Error: библиотека «НетТакой» не найдена')
     assert 'СП (СтандартныеПодсистемы)' in text and 'ДБ (БиблиотекаДемо)' in text
     # Основная конфигурация — не библиотека.
-    assert run(pm, 'search_code', query=CALL, library='ДемоКонфигурацияСклада').startswith('Error:')
+    assert run(pm, 'search_code', query=CALL, library='ДемоСБиблиотеками').startswith('Error:')
 
 
 def test_semantic_search_items_and_filter(pm):
