@@ -1,5 +1,17 @@
 # Журнал изменений
 
+## Unreleased
+
+### Новое
+
+- Общая очередь переиндексаций для нескольких экземпляров на одном хосте:
+  `ARIADNA_REINDEX_SLOTS_DIR` (каталог хоста, смонтированный во все контейнеры) и
+  `ARIADNA_REINDEX_SLOTS` (одновременных прогонов, по умолчанию 2). Ожидающая
+  переиндексация остаётся в `indexing` с `progress_phase='queued'` и новым полем
+  `queue_position` в `/api/projects/{id}/status`; MCP `get_index_status` — строки
+  `Progress phase: queued` и `Queue position: N`. Без переменной поведение прежнее.
+  См. docs/operations.md.
+
 ## 1.13.0
 
 Надёжность ответов для агентов и помощника Тесея: дерево вызовов без раздувания,

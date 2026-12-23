@@ -536,6 +536,9 @@ class ProjectManager:
         self._schema_reindex_worker: threading.Thread | None = None
         self._schema_reindex_worker_running = False
         self._reindex_local = threading.local()
+        # project_id -> место в общей очереди переиндексаций сервера (1 —
+        # следующий), пока прогон ждёт слот (src/core/reindex_slots.py).
+        self._queue_positions: dict[str, int] = {}
         self._platform_workers: set[threading.Thread] = set()
         self._closing_platform_workers = False
         self._platform_warm_pending: OrderedDict[str, tuple[str, bool]] = OrderedDict()
@@ -3862,27 +3865,33 @@ class ProjectManager:
             db.close()
             raise
         succeeded = False
-        # Писатель живёт отдельно от пула. Читатели пула могут видеть его
-        # commits через WAL и не могут вытеснить его соединение.
-        self._invalidate_analysis_caches(project_id)
-        if db.rebuild_required:
-            # Маркер требует перестроить весь индекс, поэтому частичную
-            # переиндексацию повышаем до полного прохода по источникам.
-            source_id = None
-        if source_id is None:
-            try:
-                self._seed_from_base(project, db)
-            except Exception:
-                # Засев — только ускорение: без него индекс строится с нуля.
-                logger.exception("Проект %s: индекс базы не скопирован — индексация с нуля",
-                                 project_id)
-
-        # Этап 4/D7 item 3: durability is not a concern for an index that's
-        # fully rebuildable from source — trade it for write throughput for
-        # the duration of this reindex, then restore.
-        db.conn.execute("PRAGMA synchronous=OFF")
-
+        slot = None
         try:
+            # Общая очередь сервера: ждём слот уже со статусом indexing
+            # (фаза 'queued'), но до любой тяжёлой работы — засева от базы и
+            # Indexer. Без ARIADNA_REINDEX_SLOTS_DIR — сразу, как раньше.
+            slot = self._wait_reindex_slot(project_id, db)
+
+            # Писатель живёт отдельно от пула. Читатели пула могут видеть его
+            # commits через WAL и не могут вытеснить его соединение.
+            self._invalidate_analysis_caches(project_id)
+            if db.rebuild_required:
+                # Маркер требует перестроить весь индекс, поэтому частичную
+                # переиндексацию повышаем до полного прохода по источникам.
+                source_id = None
+            if source_id is None:
+                try:
+                    self._seed_from_base(project, db)
+                except Exception:
+                    # Засев — только ускорение: без него индекс строится с нуля.
+                    logger.exception("Проект %s: индекс базы не скопирован — индексация с нуля",
+                                     project_id)
+
+            # Этап 4/D7 item 3: durability is not a concern for an index that's
+            # fully rebuildable from source — trade it for write throughput for
+            # the duration of this reindex, then restore.
+            db.conn.execute("PRAGMA synchronous=OFF")
+
             if db.rebuild_required and not any(
                     source.xml_path and self.source_path(project_id, source.xml_path).is_dir()
                     for source in project.sources):
@@ -4112,12 +4121,48 @@ class ProjectManager:
                                  project_id)
             raise
         finally:
-            if db.conn:
-                db.conn.execute("PRAGMA synchronous=NORMAL")
-                db.conn.commit()
-            db.close()
+            self._queue_positions.pop(project_id, None)
+            try:
+                if db.conn:
+                    db.conn.execute("PRAGMA synchronous=NORMAL")
+                    db.conn.commit()
+                db.close()
+            finally:
+                if slot is not None:
+                    slot.release()
             if succeeded:
                 self._warm_related(project_id)
+
+    def _wait_reindex_slot(self, project_id: str, db: Database):
+        """Дождаться слота общей очереди переиндексаций (reindex_slots).
+
+        Пока слот занят другими экземплярами или проектами, статус остаётся
+        indexing, фаза — 'queued', место в очереди — reindex_queue_position().
+        None — очередь выключена (нет ARIADNA_REINDEX_SLOTS_DIR или Windows).
+        """
+        from . import reindex_slots
+        slots = reindex_slots.from_env()
+        if slots is None:
+            return None
+
+        def on_wait(position: int) -> None:
+            self._queue_positions[project_id] = position
+            db.update_state(progress_phase='queued', progress_current=0, progress_total=0)
+            logger.info("Проект %s: переиндексация в очереди сервера, %d-й", project_id, position)
+
+        slot = slots.acquire(project_id, on_wait=on_wait)
+        if project_id in self._queue_positions:
+            # Дождались: фаза — снова начальная, затем место в очереди убирается,
+            # чтобы опрос не увидел 'queued' без позиции.
+            db.update_state(progress_phase='scanning')
+            self._queue_positions.pop(project_id, None)
+            logger.info("Проект %s: слот очереди переиндексаций получен", project_id)
+        return slot
+
+    def reindex_queue_position(self, project_id: str) -> int:
+        """Место проекта в общей очереди переиндексаций (1 — следующий);
+        0 — проект в очереди не стоит."""
+        return self._queue_positions.get(self._canonical_project_id(project_id), 0)
 
     def _seed_from_base(self, project: 'ProjectInfo', db: Database) -> bool:
         """Первый индекс проекта с базой — копия индекса базы: дальше обычная

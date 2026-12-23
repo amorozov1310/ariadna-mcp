@@ -792,6 +792,11 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                 error = pm.index_error(project_id)
                 if error:
                     lines.append(f"Error: {error}")
+            if stats.get('status') == 'indexing' and stats.get('progress_phase') == 'queued':
+                # Ждёт слот общей очереди переиндексаций сервера (reindex_slots):
+                # строки фиксированы — по ним роботы отличают очередь от работы.
+                lines.append("Progress phase: queued")
+                lines.append(f"Queue position: {pm.reindex_queue_position(project_id)}")
             if stats.get('status') == 'indexing' and stats.get('progress_total'):
                 lines.append(
                     f"Progress: {stats.get('progress_current', 0)}/{stats['progress_total']} "

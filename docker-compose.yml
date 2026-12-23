@@ -45,6 +45,11 @@ services:
       # Пусто — обычная Ариадна.
       - ARIADNA_BRAND=${ARIADNA_BRAND:-}
       - ARIADNA_BRAND_HOME=${ARIADNA_BRAND_HOME:-}
+      # Общая очередь переиндексаций нескольких экземпляров на одном хосте
+      # (docs/operations.md): каталог слотов внутри контейнера и число слотов.
+      # Пусто — очереди нет, индексация сразу.
+      - ARIADNA_REINDEX_SLOTS_DIR=${ARIADNA_REINDEX_SLOTS_DIR:-}
+      - ARIADNA_REINDEX_SLOTS=${ARIADNA_REINDEX_SLOTS:-}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9878/health"]
       interval: 30s
