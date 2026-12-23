@@ -408,6 +408,30 @@ CREATE TABLE IF NOT EXISTS card_modules (
     object_synonym TEXT DEFAULT '',
     card_format    INTEGER DEFAULT 0
 );
+-- Встроенные библиотеки источника (src/core/libraries.py): что регистрирует
+-- процедура ПриДобавленииПодсистемы(Описание) общего модуля. kind —
+-- 'library' или 'configuration' (основная конфигурация регистрируется так же).
+-- Пересчитываются целиком после каждой переиндексации.
+CREATE TABLE IF NOT EXISTS libraries (
+    source_id   TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    name_cf     TEXT NOT NULL,
+    short_name  TEXT DEFAULT '',
+    version     TEXT DEFAULT '',
+    kind        TEXT NOT NULL DEFAULT 'library',
+    subsystem   TEXT DEFAULT '',
+    module_name TEXT DEFAULT '',
+    PRIMARY KEY (source_id, name_cf)
+) WITHOUT ROWID;
+-- Принадлежность объекта библиотеке (через рекурсивный состав её корневой
+-- подсистемы). role: 'library' — код библиотеки, 'override' — модуль
+-- *Переопределяемый (точка переопределения, по смыслу прикладной код).
+CREATE TABLE IF NOT EXISTS object_library (
+    object_id  INTEGER NOT NULL REFERENCES metadata_objects(id) ON DELETE CASCADE,
+    library_cf TEXT NOT NULL,
+    role       TEXT NOT NULL DEFAULT 'library',
+    PRIMARY KEY (object_id, library_cf)
+) WITHOUT ROWID;
 """
 
 
@@ -899,7 +923,7 @@ class Database:
         """Clear all data, keep schema."""
         if not self.conn:
             self.connect()
-        for table in ['card_chunks', 'card_fts', 'card_modules', 'form_attributes', 'object_properties',
+        for table in ['object_library', 'libraries', 'card_chunks', 'card_fts', 'card_modules', 'form_attributes', 'object_properties',
                       'object_queries', 'object_query_refs',
                       'module_stat', 'object_stat', 'graph_state', 'factory_cache', 'calls_resolved', 'calls', 'procedures', 'module_text_fts',
                       'module_text', 'form_events', 'modules',

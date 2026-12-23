@@ -32,6 +32,9 @@ from .tools import execute_tool, is_error_text, semantic_search_payload
 _PID = "ID проекта (необязательно, если в реестре только один проект)"
 _SID = "ID источника (пусто = все источники)"
 _LIMIT = "Макс. результатов на страницу (не больше 500; дальше — через offset)"
+_LIB = ("Встроенная библиотека: имя (СтандартныеПодсистемы), краткое имя (суффикс модуля ОбновлениеИнформационнойБазы…) или корневая подсистема — "
+        "только её объекты; none — без кода библиотек (модули *Переопределяемый остаются). "
+        "Список библиотек и версии — get_index_status")
 _OFFSET = "Пропустить первые N результатов (пагинация, см. offset= в подсказке 'use offset=N for more')"
 
 _READ_ONLY = ToolAnnotations(readOnlyHint=True)
@@ -104,6 +107,8 @@ if HAS_MCP:
         evidence_kind: str = Field(description='source_excerpt — фрагмент кода из индекса, card_header — заголовок карточки')
         snippet: str = Field(description='Строка кода рядом с совпадением')
         snippet_line: int
+        library: str = Field(default='', description='Встроенная библиотека объекта модуля (СтандартныеПодсистемы и т. п., краткое имя), пусто — не библиотечный код')
+        library_role: str = Field(default='', description='override — модуль *Переопределяемый библиотеки (точка переопределения)')
 
     class Freshness(BaseModel):
         index_state: str = Field(description='ready | indexing | error | empty')
@@ -203,7 +208,8 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
 
     @mcp.tool(
         description="Список источников данных проекта (основная конфигурация + расширения) "
-                     "с версией конфигурации и временем последней индексации.",
+                     "с версией конфигурации и временем последней индексации; под источником — "
+                     "встроенные библиотеки с версиями (СтандартныеПодсистемы и др.).",
         annotations=_READ_ONLY,
     )
     def list_sources(
@@ -214,7 +220,8 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
 
     @mcp.tool(
         description="Статистика индекса проекта: количество объектов, реквизитов, модулей, "
-                     "процедур; статус (включая прогресс фоновой переиндексации).",
+                     "процедур; статус (включая прогресс фоновой переиндексации); встроенные библиотеки "
+                     "с версиями — по ним видно, например, версию стандартных подсистем в базе.",
         annotations=_READ_ONLY,
     )
     def get_index_status(
@@ -318,9 +325,10 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         source_id: Annotated[str | None, Field(description=_SID)] = None,
         limit: Annotated[int, Field(description=_LIMIT)] = 20,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
+        library: Annotated[str | None, Field(description=_LIB)] = None,
     ) -> str:
         return run(ctx, 'search_metadata', project_id=project_id, query=query, kind=kind,
-                    source_id=source_id, limit=limit, offset=offset)
+                    source_id=source_id, limit=limit, offset=offset, library=library)
 
     @mcp.tool(
         description="Полная карточка объекта: реквизиты с типами, табличные части, формы, "
@@ -376,9 +384,10 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         source_id: Annotated[str | None, Field(description=_SID)] = None,
         limit: Annotated[int, Field(description=_LIMIT)] = 50,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
+        library: Annotated[str | None, Field(description=_LIB)] = None,
     ) -> str:
         return run(ctx, 'find_references', project_id=project_id, object_name=object_name,
-                    source_id=source_id, limit=limit, offset=offset)
+                    source_id=source_id, limit=limit, offset=offset, library=library)
 
     @mcp.tool(
         description="Сырьё для знаний о базе. kind=Отчет (по умолчанию) — отчёты, у которых есть "
@@ -438,10 +447,11 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         source_id: Annotated[str | None, Field(description=_SID)] = None,
         limit: Annotated[int, Field(description=_LIMIT)] = 30,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
+        library: Annotated[str | None, Field(description=_LIB)] = None,
     ) -> str:
         return run(ctx, 'search_procedures', project_id=project_id, query=query,
                     module_filter=module_filter, export_only=export_only,
-                    source_id=source_id, limit=limit, offset=offset)
+                    source_id=source_id, limit=limit, offset=offset, library=library)
 
     @mcp.tool(
         description="Исходный код одной процедуры/функции с номерами строк. Модуль и имя "
@@ -568,9 +578,11 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         source_id: Annotated[str | None, Field(description=_SID)] = None,
         limit: Annotated[int, Field(description=_LIMIT)] = 30,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
+        library: Annotated[str | None, Field(description=_LIB)] = None,
     ) -> str:
         return run(ctx, 'search_code', project_id=project_id, query=query,
-                    file_pattern=file_pattern, source_id=source_id, limit=limit, offset=offset)
+                    file_pattern=file_pattern, source_id=source_id, limit=limit, offset=offset,
+                    library=library)
 
     @mcp.tool(
         description="Поиск процедур по смыслу — вопрос своими словами: «где рассчитывается "
@@ -589,8 +601,10 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         source_id: Annotated[str | None, Field(description=_SID)] = None,
         limit: Annotated[int, Field(description="Макс. результатов на страницу (не больше 50; дальше — через offset)")] = 10,
         offset: Annotated[int, Field(description=_OFFSET)] = 0,
+        library: Annotated[str | None, Field(description=_LIB)] = None,
     ) -> Annotated[CallToolResult, SemanticSearchResult]:
-        args = dict(project_id=project_id, query=query, source_id=source_id, limit=limit, offset=offset)
+        args = dict(project_id=project_id, query=query, source_id=source_id, limit=limit, offset=offset,
+                    library=library)
         try:
             data = semantic_search_payload(pm, args, allowed_projects=_scope(ctx))
         except PROJECT_GONE:

@@ -3972,6 +3972,21 @@ class ProjectManager:
                 source.indexed_at = datetime.now().isoformat()
                 progress['done'] += len(walked.get(source.id, []))
 
+            # Встроенные библиотеки (src/core/libraries.py) — по всем источникам
+            # заново: несколько запросов к индексу. Сбой не делает индекс
+            # ошибочным — выдача просто без пометок библиотек.
+            try:
+                from .libraries import refresh_libraries
+                found = refresh_libraries(db.conn)
+                db.conn.commit()
+                for sid, libs in found.items():
+                    if libs:
+                        logger.info('Проект %s, источник %s: библиотеки %s', project_id, sid,
+                                    ', '.join(f"{l['name']} {l['version']}".strip() for l in libs))
+            except Exception:
+                db.conn.rollback()
+                logger.exception('Проект %s: встроенные библиотеки не определены', project_id)
+
             # Resolve the call graph (1.2) — recomputed in full every time,
             # regardless of full vs. partial reindex: it's cheap (table
             # scans + dict joins, no per-call queries) and a partial reindex
@@ -4674,6 +4689,7 @@ class ProjectManager:
 
         self._clear_source_metadata(db, source_id)
         conn.execute("DELETE FROM parser_state WHERE source_id=?", (source_id,))
+        conn.execute("DELETE FROM libraries WHERE source_id=?", (source_id,))
         conn.execute("DELETE FROM modules WHERE source_id=?", (source_id,))
         conn.execute("DELETE FROM metadata_objects WHERE source_id=?", (source_id,))
         conn.execute("DELETE FROM sources WHERE id=?", (source_id,))

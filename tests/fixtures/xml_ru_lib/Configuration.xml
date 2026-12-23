@@ -1,0 +1,27 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+	<Configuration uuid="2a9cdf56-7ae2-5f35-8b9e-481c71aa671f">
+		<Properties>
+			<Name>ДемоСБиблиотеками</Name>
+			<Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Демо-конфигурация с библиотеками</v8:content></v8:item></Synonym>
+			<Comment>Синтетическая конфигурация для тестов встроенных библиотек</Comment>
+			<ScriptVariant>Russian</ScriptVariant>
+			<Version>2.0.1.1</Version>
+			<CompatibilityMode>Version8_3_24</CompatibilityMode>
+		</Properties>
+		<ChildObjects>
+			<CommonModule>ОбновлениеИнформационнойБазыСП</CommonModule>
+			<CommonModule>ОбновлениеИнформационнойБазыДБ</CommonModule>
+			<CommonModule>ОбновлениеИнформационнойБазыДемо</CommonModule>
+			<CommonModule>ОбщегоНазначения</CommonModule>
+			<CommonModule>ОбщегоНазначенияПереопределяемый</CommonModule>
+			<CommonModule>ДемоСервис</CommonModule>
+			<CommonModule>СкладСервер</CommonModule>
+			<Catalog>Пользователи</Catalog>
+			<Catalog>Склады</Catalog>
+			<Subsystem>СтандартныеПодсистемы</Subsystem>
+			<Subsystem>ДемоИнструменты</Subsystem>
+			<Subsystem>Склад</Subsystem>
+		</ChildObjects>
+	</Configuration>
+</MetaDataObject>

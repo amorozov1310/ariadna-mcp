@@ -537,13 +537,22 @@ _RESULT_COLUMNS = ('p.start_line AS proc_start, p.end_line AS proc_end, p.is_exp
                    'p.kind AS proc_kind, m.file_path, m.id AS module_id')
 
 
-def _exact_name_rows(conn, name: str, source_id: str | None, limit: int):
+def _library_cond(library, conds: list, params: list) -> None:
+    """Фильтр по встроенной библиотеке (src/core/libraries.py) — по объекту модуля m."""
+    if library is not None:
+        cond, cond_params = library.condition('m.object_id')
+        conds.append(cond)
+        params.extend(cond_params)
+
+
+def _exact_name_rows(conn, name: str, source_id: str | None, limit: int, library=None):
     """Процедуры с именем, ровно равным запросу: сначала самые вызываемые
     (исходный метод, а не его обёртки), затем экспортные методы общих модулей."""
     conds, params = ['p.name_cf = ?'], [name.casefold()]
     if source_id:
         conds.append('m.source_id = ?')
         params.append(source_id)
+    _library_cond(library, conds, params)
     return conn.execute(
         f"""SELECT p.id AS procedure_id, 0 AS chunk_no, p.start_line, p.end_line, 0.0 AS score,
                    p.name AS procedure_name, m.name AS module_name, m.source_id,
@@ -558,7 +567,7 @@ def _exact_name_rows(conn, name: str, source_id: str | None, limit: int):
             LIMIT ?""", params + [limit]).fetchall()
 
 
-def _glossary_rows(engine, conn, query: str, source_id: str | None) -> list[dict]:
+def _glossary_rows(engine, conn, query: str, source_id: str | None, library=None) -> list[dict]:
     """Процедуры из словаря проекта (engine.glossary) — первыми, match 'glossary'."""
     finder = getattr(engine, '_glossary_procedure_ids', None)
     found = finder(query) if finder else []
@@ -568,6 +577,7 @@ def _glossary_rows(engine, conn, query: str, source_id: str | None) -> list[dict
         if source_id:
             conds.append('m.source_id = ?')
             params.append(source_id)
+        _library_cond(library, conds, params)
         r = conn.execute(
             f"""SELECT p.id AS procedure_id, 0 AS chunk_no, p.start_line, p.end_line, 0.0 AS score,
                        p.name AS procedure_name, m.name AS module_name, m.source_id,
@@ -583,7 +593,7 @@ def _glossary_rows(engine, conn, query: str, source_id: str | None) -> list[dict
 
 
 def search_cards(engine, query: str, source_id: str | None = None,
-                 limit: int = 20, pool: int = 200) -> list[dict]:
+                 limit: int = 20, pool: int = 200, library=None) -> list[dict]:
     """Лексический поиск по карточкам с рангом BM25 — по процедурам.
 
     Из пула лучших фрагментов (pool) у каждой процедуры остаётся лучший;
@@ -596,13 +606,14 @@ def search_cards(engine, query: str, source_id: str | None = None,
         return []
     conn = engine.db.read_conn()
     match = _match(drop_common_terms(engine.db, conn, terms))
-    exact = _exact_name_rows(conn, query.strip(), source_id, limit) \
+    exact = _exact_name_rows(conn, query.strip(), source_id, limit, library) \
         if _IDENTIFIER.match(query.strip()) else []
-    glossary = _glossary_rows(engine, conn, query, source_id)
+    glossary = _glossary_rows(engine, conn, query, source_id, library)
     conds, params = ['card_fts MATCH ?'], [match]
     if source_id:
         conds.append('m.source_id = ?')
         params.append(source_id)
+    _library_cond(library, conds, params)
     rows = conn.execute(
         f"""SELECT c.procedure_id, c.chunk_no, c.start_line, c.end_line,
                    bm25(card_fts, {HEAD_WEIGHT}, 1.0) * (1 + {EXPORT_BONUS} * p.is_export) AS score,

@@ -1,0 +1,22 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+	<Catalog uuid="897e54e2-80ce-51b5-9280-92c1d74ae812">
+		<Properties>
+			<Name>Пользователи</Name>
+			<Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Пользователи</v8:content></v8:item></Synonym>
+			<Comment/>
+		</Properties>
+		<ChildObjects>
+			<Attribute uuid="9c9e581b-46b7-5fc6-be92-0e91913f440f">
+				<Properties>
+					<Name>ОсновнойСклад</Name>
+					<Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>ОсновнойСклад</v8:content></v8:item></Synonym>
+					<Comment/>
+					<Type>
+						<v8:Type>cfg:CatalogRef.Склады</v8:Type>
+					</Type>
+				</Properties>
+			</Attribute>
+		</ChildObjects>
+	</Catalog>
+</MetaDataObject>
