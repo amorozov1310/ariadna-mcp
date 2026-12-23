@@ -903,11 +903,12 @@ class _BatchServer:
     """Ариадна для робота: main уже совпадает с выгрузкой, расширение новое.
     Разница принимается без индексации (reindex=0), в конце — одна переиндексация проекта."""
 
-    def __init__(self, manifests):
+    def __init__(self, manifests, queue_script=None):
         import http.server
         import threading
         import urllib.parse
-        state = self.state = {'calls': [], 'status': 'ready', 'pending': False}
+        # queue_script — ответы /status после переиндексации по очереди (последний повторяется).
+        state = self.state = {'calls': [], 'status': 'ready', 'pending': False, 'script': None}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = 'HTTP/1.1'
@@ -928,6 +929,10 @@ class _BatchServer:
                 if path.endswith('/manifest'):
                     source = path.split('/sources/')[1].split('/')[0]
                     self._json(manifests.get(source) or {'version': 'v0', 'templates': 'dcs', 'files': {}})
+                elif path.endswith('/status') and state['script']:
+                    script = state['script']
+                    item = script.pop(0) if len(script) > 1 else script[0]
+                    self._json({'pending_reindex': False, 'error': '', **item})
                 elif path.endswith('/status'):
                     current = state['status']
                     if current == 'indexing':                     # следующий опрос — уже готово
@@ -947,6 +952,8 @@ class _BatchServer:
                     self._json({'status': 'applied', 'duration_sec': 0.1})
                 elif path.endswith('/reindex'):
                     state['status'] = 'indexing'
+                    if queue_script:
+                        state['script'] = [dict(item) for item in queue_script]
                     self._json({'status': 'started'})
                 else:
                     self._json({'detail': 'нет'}, 404)
@@ -1020,3 +1027,66 @@ def test_bash_robot_skips_unchanged_and_reindexes_once(tmp_path):
         server.close()
     assert proc.returncode == 0, proc.stdout + proc.stderr
     _check_batch(server, proc.stdout)
+
+
+_QUEUE_ENV = {'ARIADNA_POLL_SEC': '1', 'ARIADNA_TIMEOUT_SEC': '3'}
+_QUEUED = {'status': 'indexing', 'progress_phase': 'queued'}
+
+
+def _run_queue_robot(tmp_path, script, env_extra, queue_script):
+    """Запускает робота (PowerShell на Windows, bash на Linux) против сервера с очередью.
+    Возвращает (код, журнал)."""
+    windows = os.name == 'nt'
+    if windows:
+        if shutil.which('powershell.exe') is None or shutil.which('curl.exe') is None \
+                or shutil.which('python.exe') is None:
+            pytest.skip('нужны Windows PowerShell, curl.exe и python.exe')
+        python = shutil.which('python.exe')
+    else:
+        if shutil.which('bash') is None or shutil.which('python3') is None or shutil.which('curl') is None:
+            pytest.skip('нужны bash, curl и python3 (POSIX)')
+        python = shutil.which('python3')
+    dump, manifests = _batch_dump(tmp_path, python)
+    server = _BatchServer(manifests, queue_script=queue_script)
+    env = {**os.environ, **env_extra}
+    try:
+        if windows:
+            cmd = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                   str(Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.ps1'),
+                   '-SkipDump', '-SkipPlatformHelp', '-DumpDir', str(dump), '-AriadnaUrl', server.url,
+                   '-Project', 'p', '-TimeoutMinutes', '2']
+        else:
+            cmd = ['bash', str(Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.sh'),
+                   '--skip-dump', '--skip-platform-help', '--dump-dir', str(dump), '--ariadna-url', server.url,
+                   '--project', 'p', '--timeout-minutes', '2']
+        proc = subprocess.run(cmd, capture_output=True, timeout=300, env=env)
+    finally:
+        server.close()
+    logs = ''.join(f.read_text(encoding='utf-8-sig') for f in (dump / 'logs').glob('update_*.log'))
+    # Только файл журнала: те же строки робот дублирует в stdout (счёт повторов был бы вдвое больше).
+    return proc.returncode, logs + '\n' + proc.stderr.decode('utf-8', 'replace')
+
+
+def test_robot_queue_time_is_not_counted_in_timeout(tmp_path):
+    """Очередь Ариадны (позиции 2→1) длиннее таймаута, но не засчитывается: ждём индексацию и успех."""
+    code, log = _run_queue_robot(tmp_path, None, _QUEUE_ENV, [
+        {**_QUEUED, 'queue_position': 2}, {**_QUEUED, 'queue_position': 2}, {**_QUEUED, 'queue_position': 2},
+        {**_QUEUED, 'queue_position': 1}, {**_QUEUED, 'queue_position': 1},
+        {'status': 'indexing', 'progress_phase': 'indexing'}, {'status': 'ready'}])
+    assert code == 0, log
+    assert log.count('Ариадна: в очереди на переиндексацию, позиция 2') == 1, log
+    assert log.count('Ариадна: в очереди на переиндексацию, позиция 1') == 1, log
+    assert 'Проект переиндексирован' in log
+
+
+def test_robot_old_server_without_queue_fields_times_out_as_before(tmp_path):
+    """Старая Ариадна без progress_phase: индексация дольше таймаута прерывает робота, как раньше."""
+    code, log = _run_queue_robot(tmp_path, None, _QUEUE_ENV, [{'status': 'indexing'}])
+    assert code == 2 and 'Переиндексация не закончилась' in log, log
+    assert 'в очереди' not in log
+
+
+def test_robot_gives_up_on_endless_queue(tmp_path):
+    code, log = _run_queue_robot(tmp_path, None, {**_QUEUE_ENV, 'ARIADNA_QUEUE_CAP_SEC': '3'},
+                                 [{**_QUEUED, 'queue_position': 1}])
+    assert code == 2 and 'стоит в очереди Ариадны' in log, log
