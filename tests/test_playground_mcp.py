@@ -53,6 +53,7 @@ CASES = {
     'diagnose_index': {},
     'find_broken_calls': {'limit': '5'},
     'check_platform_calls': {'limit': '5'},
+    'check_code': {'code': 'Процедура А()\n\tЦеныСервер.Нет();\nКонецПроцедуры'},
     # Базы у проекта нет — сверяется одинаковая ошибка с подсказкой.
     'diff_from_base': {},
     'update_conflicts': {'release_project': 'p1'},
@@ -150,7 +151,7 @@ def _play(client, tool: str, params: dict) -> dict:
 
 def test_cases_cover_every_mcp_tool():
     assert set(CASES) == set(_schemas())
-    assert len(CASES) == 27
+    assert len(CASES) == 28
 
 
 def test_mcp_and_web_use_only_index_after_export_moves(web, tmp_path, monkeypatch):

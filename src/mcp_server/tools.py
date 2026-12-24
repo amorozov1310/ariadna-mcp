@@ -12,6 +12,7 @@ project_id anyway; a single-project registry now just defaults to it).
 import re
 import sqlite3
 
+from ..core import code_check
 from ..core.parser_fingerprint import index_uses_old_parser
 from ..core.platform_check import (LEVELS, ReportUnavailable, check_calls, check_index,
                                    old_index_message)
@@ -332,6 +333,8 @@ _PAGED_TOOLS = ('search_metadata', 'search_attributes', 'find_references', 'list
 # Сколько процедур «Missing from index» показывает diagnose_index: на большой
 # конфигурации их тысячи, а для диагностики хватает первых.
 DIAGNOSE_MISSING_SHOWN = 100
+# Замечаний каждого уровня в ответе check_code.
+CODE_CHECK_SHOWN = 50
 # Индекс неполный: файлы объектов метаданных не прочитались при последней
 # индексации (Indexer.index_metadata сохраняет прежние строки таких объектов).
 UNREADABLE_NOTE = ("индекс неполный — не прочитано файлов метаданных выгрузки: {n}; "
@@ -490,6 +493,25 @@ def format_update_conflicts_summary(project_id: str, result) -> str:
 
 def format_conflict_line(c) -> str:
     return f"  [{c.title}] {c.target}" + (f" — {c.note}" if c.note else '')
+
+
+def format_code_check(project_id: str, result, module_name: str = '') -> str:
+    by_level = code_check.group_by_level(result.findings)
+    errors, warnings = by_level.get('error', []), by_level.get('warning', [])
+    lines = [f'Проверка кода по проекту «{project_id}»' + (f', модуль {module_name}' if module_name else '')
+             + f'. Ошибки — {len(errors)}, предупреждения — {len(warnings)}.']
+    for title, items in (('Ошибки', errors), ('Предупреждения', warnings)):
+        if items:
+            lines += ['', f'{title}:'] + [f'  строка {line}: {text}' for line, _, text in items[:CODE_CHECK_SHOWN]]
+            if len(items) > CODE_CHECK_SHOWN:
+                lines.append(f'  … ещё {len(items) - CODE_CHECK_SHOWN}: исправьте показанные и проверьте снова')
+    lines += ['', 'Проверено: ' + ('; '.join(result.done) or 'ничего') + '.']
+    if result.not_done:
+        lines.append('НЕ проверено: ' + '; '.join(result.not_done) + '.')
+    if result.unchecked:
+        lines.append(f'Вызовов с неизвестным типом получателя — {result.unchecked}: их методы не сверялись.')
+    lines.append('Код не выполнялся: верный ли результат, покажет только запуск.')
+    return '\n'.join(lines)
 
 
 def is_error_text(text: str) -> bool:
@@ -1246,6 +1268,23 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                                      (args.get('module_name') or '').strip())
             text = format_broken_calls(project_id, result, offset, max(1, int(limit_arg or 50)))
             return f'{old_index_message(project_id)}\n{text}' if old_index else text
+
+        case 'check_code':
+            code = args.get('code')
+            if not isinstance(code, str) or not code.strip():
+                return 'Error: передайте в code текст процедуры или модуля.'
+            if len(code) > code_check.MAX_CODE:
+                return f'Error: код длиннее {code_check.MAX_CODE} знаков, проверяйте по частям.'
+            conn = engine.db.read_conn()
+            module = None
+            if name := (args.get('module_name') or '').strip():
+                module = code_check.resolve_module(conn, name)
+                if module is None:
+                    return f'Error: модуль «{name}» не найден. Точное имя — в выдаче search_procedures.'
+            index = _project_help(pm, pm.get_project(project_id))
+            result = code_check.check_code(conn, code, module=module, mode=pm.platform_mode(project_id),
+                                           help_index=None if isinstance(index, str) else index)
+            return format_code_check(project_id, result, module['name'] if module else '')
 
         case 'check_platform_calls':
             if source_id and (error := _unknown_source_error(pm, project_id, source_id)):

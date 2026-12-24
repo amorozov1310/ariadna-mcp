@@ -31,8 +31,29 @@ if [ -s "$tmp/git.txt" ]; then
   done < "$tmp/git.txt"
 fi
 
+# bsl-analyzer для check_code: один файл, лицензия MIT; версия и сумма закреплены.
+# Обновляете версию — замените сумму (checksums.txt выпуска) и прогоните tests/test_code_check.py.
+BSL_VERSION=v0.4.10
+BSL_SHA256=789bfac5b95db88534fc136672270119d04d1dd65cd3af65a61de9a2b7792bc3
+if [ "$(uname -m)" = x86_64 ]; then
+  python - "$tmp/wheels" "$BSL_VERSION" "$BSL_SHA256" <<'PY'
+import hashlib, sys, urllib.request
+target, version, expected = sys.argv[1:]
+repo = 'itrous/bsl-analyzer'
+def get(url):
+    with urllib.request.urlopen(url, timeout=300) as response:
+        return response.read()
+data = get(f'https://github.com/{repo}/releases/download/{version}/bsl-analyzer-app-linux-amd64')
+if hashlib.sha256(data).hexdigest() != expected:
+    sys.exit('bsl-analyzer: контрольная сумма не совпала')
+open(f'{target}/bsl-analyzer', 'wb').write(data)
+for name in ('LICENSE-MIT', 'NOTICE'):
+    open(f'{target}/bsl-analyzer.{name}', 'wb').write(get(f'https://raw.githubusercontent.com/{repo}/{version}/{name}'))
+PY
+fi
+
 # Всё скачано — заменить прежний набор.
 find docker-wheels -maxdepth 1 -type f \
-  \( -name '*.whl' -o -name '*.tar.gz' -o -name '*.zip' \) -delete
+  \( -name '*.whl' -o -name '*.tar.gz' -o -name '*.zip' -o -name 'bsl-analyzer*' \) -delete
 mv "$tmp"/wheels/* docker-wheels/
 echo "docker-wheels: $(ls docker-wheels | grep -vc '^fetch.sh$') файлов"
