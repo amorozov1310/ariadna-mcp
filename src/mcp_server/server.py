@@ -79,6 +79,7 @@ INSTRUCTIONS = """\
   (сводка → object_name → module_name + procedure_name), если у проекта задана база.
 - «что сломано», «проверь код перед выкладкой»: find_broken_calls — вызовы методов, которых
   нет в модуле или которые не экспортные (упадут «Метод объекта не обнаружен»).
+- написали или исправили код — проверьте его до выдачи: check_code(code, module_name).
 - Вызовы платформы, режим совместимости и клиентский контекст проверяет check_platform_calls.
 - обновление на новый релиз: update_conflicts(release_project=проект с новой типовой) —
   где доработки пересекаются с изменениями релиза, и обе правки процедуры.
@@ -677,6 +678,24 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
     ) -> str:
         return run(ctx, 'check_platform_calls', project_id=project_id, source_id=source_id,
                    limit=limit, offset=offset, level=level)
+
+    @mcp.tool(
+        description="Проверить написанный код BSL до вставки в конфигурацию: передайте текст процедуры или "
+                     "модуля целиком. Ищет синтаксические ошибки, несуществующие методы платформы и общих "
+                     "модулей, вызовы без «Экспорт», объекты, таблицы, поля запросов и значения перечислений, "
+                     "которых нет в этой конфигурации, запрос в цикле, незакрытую транзакцию, проглоченную "
+                     "ошибку. Код не выполняется. Отчёт говорит, что проверено, а что нет: "
+                     "«замечаний нет» не доказывает, что код решает задачу.",
+        annotations=_READ_ONLY,
+    )
+    def check_code(
+        ctx: Context,
+        code: Annotated[str, Field(description="Текст BSL: одна или несколько процедур либо весь модуль")],
+        project_id: Annotated[str | None, Field(description=_PID)] = None,
+        module_name: Annotated[str | None, Field(description="Модуль, куда вставят код (имя из search_procedures): "
+                                                 "тогда учитываются его процедуры и реквизиты")] = None,
+    ) -> str:
+        return run(ctx, 'check_code', project_id=project_id, code=code, module_name=module_name)
 
     @mcp.tool(
         description="Диагностика индекса: сверяет объявления в сохранённом тексте BSL с результатом "

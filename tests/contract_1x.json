@@ -28,6 +28,30 @@
       "result": "string"
     }
   },
+  "check_code": {
+    "params": {
+      "code": {
+        "type": "string",
+        "required": true,
+        "default": "<нет умолчания>"
+      },
+      "project_id": {
+        "type": "null|string",
+        "required": false,
+        "default": null
+      },
+      "module_name": {
+        "type": "null|string",
+        "required": false,
+        "default": null
+      }
+    },
+    "read_only": true,
+    "destructive": false,
+    "output": {
+      "result": "string"
+    }
+  },
   "check_platform_calls": {
     "params": {
       "project_id": {

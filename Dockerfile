@@ -18,7 +18,12 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
     python scripts/docker_requirements.py install > /tmp/requirements.txt && \
     pip install --no-cache-dir --no-index --find-links=/tmp/wheels \
         -r /tmp/requirements.txt && \
-    rm /tmp/requirements.txt
+    rm /tmp/requirements.txt && \
+    if [ -f /tmp/wheels/bsl-analyzer ]; then \
+        install -m 755 /tmp/wheels/bsl-analyzer /usr/local/bin/bsl-analyzer && \
+        install -D -m 644 -t /usr/share/doc/bsl-analyzer \
+            /tmp/wheels/bsl-analyzer.LICENSE-MIT /tmp/wheels/bsl-analyzer.NOTICE; \
+    fi
 
 FROM base AS bytecode
 COPY src/ src/
