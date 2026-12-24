@@ -30,6 +30,8 @@ logger = logging.getLogger('ariadna')
 # инструмент MCP — пользователю, вместо «показано всё».
 SEARCH_CODE_FTS_MODULES = 50         # модулей-кандидатов из FTS
 SEARCH_CODE_FALLBACK_MODULES = 300   # модулей в резервном просмотре без FTS
+ATTRIBUTES_BRIEF = 30        # реквизитов в краткой карточке объекта
+KEY_ATTRIBUTES_BRIEF = 60    # но измерений и ресурсов регистра — до стольких
 SEARCH_CODE_MAX_PER_MODULE = 5       # вхождений из одного модуля
 RECORDED_BY_BRIEF = 15               # документов-регистраторов в detail="brief"
 SUBSYSTEM_CONTENT_BRIEF = 50         # объектов состава подсистемы в detail="brief"
@@ -1436,7 +1438,12 @@ def format_object_details(details: dict, detail: str = 'brief') -> str:
         lines.append(f"\n{standard}")
     attrs = details.get('attributes', [])
     if attrs:
-        shown_attrs = attrs[:30] if detail == 'brief' else attrs
+        # Сначала измерения и ресурсы — к ним обращается запрос; реквизиты табличных частей — последними.
+        order = {'Измерение': 0, 'Ресурс': 1}
+        attrs = sorted(attrs, key=lambda a: order.get(a['kind'], 3 if a['name'].startswith('ТЧ.') else 2))
+        keys = sum(a['kind'] in order for a in attrs)
+        limit = max(ATTRIBUTES_BRIEF, min(keys, KEY_ATTRIBUTES_BRIEF))
+        shown_attrs = attrs[:limit] if detail == 'brief' else attrs
         lines.append(f"\nРеквизиты ({len(attrs)}):")
         for a in shown_attrs:
             kind_label = f"[{a['kind']}] " if a['kind'] != 'Реквизит' else ''

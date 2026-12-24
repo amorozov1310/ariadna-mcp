@@ -156,6 +156,25 @@ def test_format_object_details_brief_truncates_attributes_to_30():
     assert 'Col1' in full
 
 
+def test_brief_card_shows_dimensions_and_resources_first():
+    def card(resources, detail='brief'):
+        attrs = ([{'name': 'ТЧ.Строки.Поле', 'kind': 'Реквизит', 'type_desc': 'Строка'}]
+                 + [{'name': f'Реквизит{i}', 'kind': 'Реквизит', 'type_desc': 'Строка'} for i in range(40)]
+                 + [{'name': f'Ресурс{i}', 'kind': 'Ресурс', 'type_desc': 'Число'} for i in range(resources)]
+                 + [{'name': 'Склад', 'kind': 'Измерение', 'type_desc': 'Строка'}])
+        details = {'object': {'full_name': 'РегистрНакопления.Тест', 'kind': 'РегистрНакопления', 'synonym': ''},
+                   'attributes': attrs}
+        return format_object_details(details, detail=detail)
+
+    text = card(2)
+    assert text.index('[Измерение] Склад') < text.index('[Ресурс] Ресурс0') < text.index('  Реквизит0 ')
+    assert 'Реквизит26 ' in text and 'Реквизит27 ' not in text and '... and 14 more' in text
+    assert 'Ресурс49 ' in card(50) and 'Реквизит0 ' not in card(50)     # ключевых полей больше 30 — видны все
+    assert 'Ресурс58 ' in card(90) and 'Ресурс59 ' not in card(90)      # но не больше 60
+    full = card(2, 'full')
+    assert full.index('Реквизит39 ') < full.index('ТЧ.Строки.Поле') and 'more' not in full
+
+
 def test_get_object_details_default_is_brief():
     with tempfile.TemporaryDirectory() as tmpdir:
         pm = _pm_with_project(tmpdir)
