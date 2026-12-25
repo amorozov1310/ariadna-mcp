@@ -12,7 +12,7 @@ project_id anyway; a single-project registry now just defaults to it).
 import re
 import sqlite3
 
-from ..core import code_check
+from ..core import changes_check, code_check
 from ..core.parser_fingerprint import index_uses_old_parser
 from ..core.platform_check import (LEVELS, ReportUnavailable, check_calls, check_index,
                                    old_index_message)
@@ -328,7 +328,7 @@ CALL_TREE_MAX_DEPTH = 10
 CALL_TREE_MAX_NODES = 2000
 _PAGED_TOOLS = ('search_metadata', 'search_attributes', 'find_references', 'list_objects',
                 'search_procedures', 'search_code', 'diff_from_base', 'update_conflicts',
-                'find_broken_calls', 'knowledge_sources', 'platform_help', 'check_platform_calls')
+                'find_broken_calls', 'check_changes', 'knowledge_sources', 'platform_help', 'check_platform_calls')
 
 # Сколько процедур «Missing from index» показывает diagnose_index: на большой
 # конфигурации их тысячи, а для диагностики хватает первых.
@@ -514,6 +514,38 @@ def format_code_check(project_id: str, result, module_name: str = '') -> str:
     return '\n'.join(lines)
 
 
+def format_changes_check(project_id: str, result, module_name: str, offset: int, limit: int) -> str:
+    part = module_name.casefold()
+    items = changes_check.grouped([f for f in result.findings if part in f.module.casefold()])
+    shown = items[offset:offset + limit]
+    lines = []
+    if offset == 0:
+        errors = sum(f.level == 'error' for f, _ in items)
+        lines.append(f'Проверка доработок «{project_id}»' + (f', модули «{module_name}»' if module_name else '')
+                     + f'. Ошибки — {errors}, предупреждения — {len(items) - errors}.')
+        lines.append(f'Проверено модулей — {result.modules}'
+                     + (f', из них по базе «{result.base}» отобрано изменённых и новых процедур — {result.procedures}' if result.base else '')
+                     + (': ' + '; '.join(result.checked) if result.checked else '') + '.')
+        if result.versions_differ:
+            lines.append('Версии проекта и базы разные: часть замечаний относится к изменениям поставщика, а не к доработкам.')
+        lines += [f'НЕ проверено — {n}.' for n in result.not_done]
+    level = place = None
+    for f, rows in shown:
+        if f.level != level:
+            level, place = f.level, None
+            lines += ['', 'Ошибки:' if level == 'error' else 'Предупреждения:']
+        if (f.source, f.module) != place:
+            place = (f.source, f.module)
+            lines.append(f'{f.module}  @{f.source}')
+        numbers = ', '.join(map(str, rows[:8])) + (f' и ещё {len(rows) - 8}' if len(rows) > 8 else '')
+        lines.append(f'  {f.procedure or "вне процедур"}, {"строка" if len(rows) == 1 else "строки"} {numbers}: {f.text}')
+    if shown:
+        lines.append(_page_trailer(len(shown), offset, limit, offset + limit < len(items)))
+    if offset == 0:
+        lines.append('Код не выполнялся. Прежде чем править, прочитайте процедуру: get_procedure_code(module_name, procedure_name).')
+    return '\n'.join(lines)
+
+
 def is_error_text(text: str) -> bool:
     """Ответ execute_tool — ожидаемая ошибка («Error: …»). Одно правило для
     MCP (server.py: такой ответ уходит клиенту с isError=true) и playground
@@ -594,6 +626,7 @@ _RECOMPUTE_NOTES = {
     'get_call_tree': GRAPH_RECOMPUTING_NOTE,
     'get_procedure_context': GRAPH_RECOMPUTING_NOTE,
     'find_broken_calls': GRAPH_RECOMPUTING_NOTE,
+    'check_changes': INDEX_RECOMPUTING_NOTE,
     'search_code': INDEX_RECOMPUTING_NOTE,
 }
 
@@ -1268,6 +1301,17 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
                                      (args.get('module_name') or '').strip())
             text = format_broken_calls(project_id, result, offset, max(1, int(limit_arg or 50)))
             return f'{old_index_message(project_id)}\n{text}' if old_index else text
+
+        case 'check_changes':
+            if source_id and (error := _unknown_source_error(pm, project_id, source_id)):
+                return error
+            all_code = bool(args.get('all_code', False))
+            if not all_code and source_id in (None, '', pm.main_source(project_id)) and (
+                    denied := _comparison_denied(pm, project_id, allowed, base=True)):
+                return denied
+            return format_changes_check(
+                project_id, pm.check_changes(project_id, source_id or '', all_code),
+                (args.get('module_name') or '').strip(), offset, max(1, int(limit_arg or 50)))
 
         case 'check_code':
             code = args.get('code')
