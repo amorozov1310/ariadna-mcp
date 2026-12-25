@@ -49,7 +49,7 @@ from mcp import Client
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_XML = ROOT / 'tests' / 'fixtures' / 'xml_ru'
-EXPECTED_TOOLS = 28
+EXPECTED_TOOLS = 29
 PREFIX = 'zz_live_'
 STRESS_PREFIX = 'zz_live_s'
 
@@ -80,6 +80,7 @@ PARITY_CASES = {
     'find_broken_calls': {'limit': 5},
     'check_platform_calls': {'limit': 5},
     'check_code': {'code': 'Процедура А()\nКонецПроцедуры'},
+    'check_changes': {},
     # Базы у временного проекта нет — сверяется одинаковая ошибка.
     'diff_from_base': {},
     'update_conflicts': {'release_project': 'нет'},

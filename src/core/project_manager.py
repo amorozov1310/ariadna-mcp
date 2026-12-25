@@ -15,7 +15,7 @@ import time
 import os
 import threading
 from collections import OrderedDict
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from functools import partial
@@ -39,6 +39,7 @@ logger = logging.getLogger('ariadna')
 DB_POOL_LIMIT = 8
 BASE_DIFF_CACHE_LIMIT = 64
 BROKEN_CALL_CACHE_LIMIT = 64
+CHANGES_CHECK_CACHE_LIMIT = 8
 PROJECT_ERROR_CACHE_LIMIT = 128
 BACKGROUND_ERROR_CACHE_LIMIT = 64
 PROJECT_ID_MAX_LENGTH = 64
@@ -526,6 +527,8 @@ class ProjectManager:
         self._warming: dict[str, threading.Thread] = {}
         # project_id -> (ключ состояния индекса, результат find_broken_calls)
         self._broken_calls: OrderedDict[str, tuple] = OrderedDict()
+        # (проект, источник, весь код) -> (ключи индексов, результат check_changes)
+        self._changes_checks: OrderedDict[tuple, tuple] = OrderedDict()
         # Фоновые переиндексации (reindex_async) — close_all их дожидается.
         self._reindexing: set[threading.Thread] = set()
         # Восстановление схемы идёт через одного воркера: несколько больших
@@ -636,6 +639,8 @@ class ProjectManager:
         """Освободить результаты, зависящие от индекса проекта."""
         with self._base_diff_lock:
             self._broken_calls.pop(project_id, None)
+            for key in [k for k in self._changes_checks if k[0] == project_id]:
+                del self._changes_checks[key]
             for key in [key for key in self._base_diffs if project_id in key[:2]]:
                 self._base_diffs.pop(key, None)
             # Активные locks живут в WeakValueDictionary до завершения
@@ -3707,6 +3712,38 @@ class ProjectManager:
         project_id = self._canonical_project_id(project_id)
         with self.read_lease(project_id) as db:
             return self._broken_calls_for_db(project_id, db, source_id, module_name)
+
+    def check_changes(self, project_id: str, source_id: str = '', all_code: bool = False):
+        """Опасные приёмы и несуществующие имена в доработках (src/core/changes_check.py).
+        Кэш — до переиндексации проекта или базы: постраничная выдача не считает заново."""
+        from .changes_check import check_changes
+        project_id = self._canonical_project_id(project_id)
+        main = self.main_source(project_id)
+        diff, base_id, no_base = None, '', ''
+        if not all_code and source_id in ('', main):
+            try:
+                base_id = self._base_of(project_id)
+                diff = self._diff_between(project_id, base_id)
+            except ValueError as e:
+                base_id, no_base = '', str(e)
+        with self.read_lease(project_id) as db, (self.read_lease(base_id) if base_id else nullcontext()) as base_db:
+            cache_key = (project_id, source_id, all_code)
+            key = (self._diff_key(db), self._diff_key(base_db) if base_db else no_base)
+            with self._base_diff_lock:
+                cached = self._changes_checks.get(cache_key)
+                if cached is not None and cached[0] == key:
+                    self._changes_checks.move_to_end(cache_key)
+                    return cached[1]
+            result = check_changes(db, source_id=source_id, main_source=main, diff=diff, base_db=base_db,
+                                   base_source=self.main_source(base_id) if base_id else 'main',
+                                   all_code=all_code, no_base=no_base)
+            # «Анализатор занят» и подобное не запоминаем: следующий вызов может удаться.
+            if self._diff_key(db) == key[0] and not any(n.startswith('опасные приёмы') for n in result.not_done):
+                with self._base_diff_lock:
+                    self._changes_checks[cache_key] = (key, result)
+                    while len(self._changes_checks) > CHANGES_CHECK_CACHE_LIMIT:
+                        self._changes_checks.popitem(last=False)
+        return result
 
     def _broken_calls_for_db(self, project_id: str, db: Database,
                              source_id: str = '', module_name: str = '') -> dict:

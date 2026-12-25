@@ -80,6 +80,7 @@ INSTRUCTIONS = """\
 - «что сломано», «проверь код перед выкладкой»: find_broken_calls — вызовы методов, которых
   нет в модуле или которые не экспортные (упадут «Метод объекта не обнаружен»).
 - написали или исправили код — проверьте его до выдачи: check_code(code, module_name).
+- ошибки и опасные приёмы в своих доработках и расширениях, без типового кода: check_changes.
 - Вызовы платформы, режим совместимости и клиентский контекст проверяет check_platform_calls.
 - обновление на новый релиз: update_conflicts(release_project=проект с новой типовой) —
   где доработки пересекаются с изменениями релиза, и обе правки процедуры.
@@ -696,6 +697,29 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
                                                  "тогда учитываются его процедуры и реквизиты")] = None,
     ) -> str:
         return run(ctx, 'check_code', project_id=project_id, code=code, module_name=module_name)
+
+    @mcp.tool(
+        description="Найти ошибки и опасные приёмы в доработках, не показывая типовой код: расширения целиком, а в "
+                     "основной конфигурации — только процедуры, которые отличаются от базы проекта (типовой). "
+                     "Ищет обращения к объектам, полям запросов и значениям перечислений, которых нет в конфигурации, "
+                     "транзакции без обработки ошибок, запрос в цикле, пустое «Исключение», недостижимый код, пароль в "
+                     "тексте, соединение без таймаута. Первый вызов на крупном проекте — до минуты. Вызовы "
+                     "несуществующих методов — find_broken_calls, свой новый код — check_code.",
+        annotations=_READ_ONLY,
+    )
+    def check_changes(
+        ctx: Context,
+        project_id: Annotated[str | None, Field(description=_PID)] = None,
+        source_id: Annotated[str | None, Field(description="Только этот источник (пусто — основная конфигурация и все расширения, "
+                                               "кроме исправлений поставщика EF_…)")] = None,
+        module_name: Annotated[str | None, Field(description="Только модули, чьё имя содержит эту строку")] = None,
+        all_code: Annotated[bool, Field(description="Проверить весь код, а не только доработки: для конфигурации, "
+                                        "написанной с нуля")] = False,
+        limit: Annotated[int, Field(description=_LIMIT)] = 50,
+        offset: Annotated[int, Field(description=_OFFSET)] = 0,
+    ) -> str:
+        return run(ctx, 'check_changes', project_id=project_id, source_id=source_id, module_name=module_name,
+                   all_code=all_code, limit=limit, offset=offset)
 
     @mcp.tool(
         description="Диагностика индекса: сверяет объявления в сохранённом тексте BSL с результатом "
