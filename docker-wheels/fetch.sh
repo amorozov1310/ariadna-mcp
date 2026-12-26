@@ -37,12 +37,20 @@ BSL_VERSION=v0.4.10
 BSL_SHA256=789bfac5b95db88534fc136672270119d04d1dd65cd3af65a61de9a2b7792bc3
 if [ "$(uname -m)" = x86_64 ]; then
   python - "$tmp/wheels" "$BSL_VERSION" "$BSL_SHA256" <<'PY'
-import hashlib, sys, urllib.request
+import hashlib, sys, time, urllib.request
 target, version, expected = sys.argv[1:]
 repo = 'itrous/bsl-analyzer'
-def get(url):
-    with urllib.request.urlopen(url, timeout=300) as response:
-        return response.read()
+def get(url, attempts=5):
+    # GitHub временами отвечает 503 — повторяем с паузой, как pip выше.
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=300) as response:
+                return response.read()
+        except OSError as exc:
+            code = getattr(exc, 'code', None)
+            if attempt == attempts or (code is not None and code < 500 and code != 429):
+                raise
+            time.sleep(3 * attempt)
 data = get(f'https://github.com/{repo}/releases/download/{version}/bsl-analyzer-app-linux-amd64')
 if hashlib.sha256(data).hexdigest() != expected:
     sys.exit('bsl-analyzer: контрольная сумма не совпала')
