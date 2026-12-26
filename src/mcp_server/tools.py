@@ -607,8 +607,8 @@ def execute_tool(pm: ProjectManager, tool: str, args: dict,
         return error
     with pm.read_lease(project_id):
         text = _execute_tool_capped(pm, tool, args, capped, requested, allowed_projects)
-        if tool in _RECOMPUTE_NOTES and not is_error_text(text):
-            note = _recompute_note(pm, project_id, tool)
+        if not is_error_text(text):
+            note = _recompute_note(pm, project_id, tool) or _absence_note(pm, project_id, text)
             if note:
                 text = f"{text}\n{note}"
         return text
@@ -631,10 +631,38 @@ _RECOMPUTE_NOTES = {
 }
 
 
+# «Не найдено» при недостроенном индексе — не доказательство, что объекта нет.
+ABSENT = re.compile(r"(?:No (?:results|procedures|code matches) found|(?:Object|Module|Procedure)\b[^\n]*? not found)")
+NOT_INDEXED_NOTE = ("(проект ещё не проиндексирован — «не найдено» не значит, что этого нет в "
+                    "конфигурации; состояние — get_index_status)")
+INDEX_FAILED_NOTE = ("(последняя индексация завершилась ошибкой — «не найдено» не значит, что этого "
+                     "нет в конфигурации; состояние — get_index_status)")
+
+
+def _absence_note(pm: ProjectManager, project_id: str, text: str) -> str:
+    """Пометка к пустому ответу, если индекс строится, не построен или построен не полностью."""
+    if not ABSENT.match(text):
+        return ''
+    try:
+        status = pm.get_project(project_id).status
+        if status == 'indexing':
+            return INDEX_RECOMPUTING_NOTE
+        if status == 'empty':
+            return NOT_INDEXED_NOTE
+        if status == 'error':
+            return INDEX_FAILED_NOTE
+        unreadable = len(pm.get_db(project_id).unreadable_files())
+    except (KeyError, sqlite3.Error):
+        return ''
+    return f'({UNREADABLE_NOTE.format(n=unreadable)})' if unreadable else ''
+
+
 def _recompute_note(pm: ProjectManager, project_id: str, tool: str) -> str:
     """Пометка неполноты, если проект переиндексируется (status
     'indexing') или граф вызовов ждёт пересчёта (graph_state.dirty — для
     инструментов графа; search_code граф не читает)."""
+    if tool not in _RECOMPUTE_NOTES:
+        return ''
     try:
         if pm.get_project(project_id).status == 'indexing':
             return _RECOMPUTE_NOTES[tool]
