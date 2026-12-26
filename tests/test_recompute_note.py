@@ -16,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from fixture_zip import zip_dir
 from src.core.project_manager import ProjectManager
-from src.mcp_server.tools import (GRAPH_RECOMPUTING_NOTE, INDEX_RECOMPUTING_NOTE,
-                                  execute_tool)
+from src.mcp_server.tools import (GRAPH_RECOMPUTING_NOTE, INDEX_FAILED_NOTE, INDEX_RECOMPUTING_NOTE,
+                                  NOT_INDEXED_NOTE, execute_tool)
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -92,3 +92,44 @@ def test_error_answers_stay_errors(pm):
     finally:
         _set_dirty(pm, False)
     assert text == "Error: direction must be 'down' or 'up'"
+
+
+# Пустые ответы: при недостроенном индексе «не найдено» — не доказательство.
+ABSENT_CALLS = {
+    'search_metadata': {'query': 'Жщжщ'},
+    'search_procedures': {'query': 'Жщжщ'},
+    'search_attributes': {'query': 'Жщжщ'},
+    'search_code': {'query': 'Жщжщ'},
+    'find_references': {'object_name': 'Справочник.Жщжщ'},
+    'get_object_details': {'full_name': 'Справочник.Жщжщ'},
+    'get_module_outline': {'module_name': 'Жщжщ'},
+    'get_procedure_code': {'module_name': 'Жщжщ', 'procedure_name': 'Жщжщ'},
+}
+
+
+def _absent(pm) -> dict:
+    return {tool: execute_tool(pm, tool, {'project_id': 'p1', **args})
+            for tool, args in ABSENT_CALLS.items()}
+
+
+@pytest.mark.parametrize('status, note', [('indexing', INDEX_RECOMPUTING_NOTE), ('empty', NOT_INDEXED_NOTE),
+                                          ('error', INDEX_FAILED_NOTE)])
+def test_absent_answers_carry_index_state(pm, status, note):
+    project = pm.get_project('p1')
+    previous = project.status
+    project.status = status
+    try:
+        answers = _absent(pm)
+        found = execute_tool(pm, 'search_procedures', {'project_id': 'p1', 'query': 'РассчитатьЦену'})
+    finally:
+        project.status = previous
+    for tool, text in answers.items():
+        assert text.endswith('\n' + note) and text.count(note) == 1, (tool, text)
+    assert note not in found    # найденное пометки не требует
+
+
+def test_absent_answers_mention_unreadable_files(pm, monkeypatch):
+    assert not [t for t, text in _absent(pm).items() if 'индекс' in text.splitlines()[-1]]
+    monkeypatch.setattr(type(pm.get_db('p1')), 'unreadable_files', lambda self: [{}, {}])
+    for tool, text in _absent(pm).items():
+        assert 'индекс неполный — не прочитано файлов метаданных выгрузки: 2' in text, (tool, text)

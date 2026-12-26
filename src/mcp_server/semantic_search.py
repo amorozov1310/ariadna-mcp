@@ -78,7 +78,8 @@ def search(engine, project_id: str, query: str, source_id: str | None,
         return ('Error: индекс карточек процедур не построен — переиндексируйте проект '
                 '(reindex), затем повторите запрос. Пока можно искать search_procedures/search_code.')
     if not has_code:
-        warnings.append('в проекте нет проиндексированного кода BSL — искать нечего')
+        warnings.append('в проекте нет проиндексированного кода BSL — искать нечего; '
+                        'если индексация идёт или не завершилась, повторите после неё (get_index_status)')
     old_format = conn.execute(
         'SELECT COUNT(*) FROM card_modules WHERE card_format != ?', (CARD_FORMAT,)).fetchone()[0]
     if old_format:
