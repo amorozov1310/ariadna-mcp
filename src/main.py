@@ -56,6 +56,8 @@ def _ensure_token_store(pm):
     if tokens is None:
         tokens = pm.token_store = TokenStore(pm.data_dir)
         tokens.initialize()
+        # Второй процесс на том же каталоге данных — только чтение (docs/adr/0004).
+        tokens.usage.writable = lambda: not pm.registry_readonly
     return tokens
 
 

@@ -164,12 +164,20 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
         user = (getattr(request, 'scope', None) or {}).get('ariadna_user')
         return user.allowed_projects() if user is not None else None
 
+    def _count(ctx) -> None:
+        """Учесть вызов инструмента за токеном запроса (src/token_usage.py)."""
+        scope = getattr(getattr(ctx.request_context, 'request', None), 'scope', None) or {}
+        user, usage = scope.get('ariadna_user'), scope.get('ariadna_usage')
+        if user is not None and usage is not None:
+            usage.record(user.id, scope)
+
     def run(ctx, name: str, **kwargs) -> str:
         # Ошибка инструмента уходит клиенту с isError=true — как и ошибки
         # валидации аргументов из SDK, а не обычным текстом. execute_tool
         # по-прежнему возвращает строку «Error: …» (её так и проверяют тесты);
         # превращение в ToolError — только здесь. SDK сам начинает текст с
         # «Error executing tool <имя>: », поэтому наш префикс «Error:» снимается.
+        _count(ctx)
         try:
             text = execute_tool(pm, name, kwargs, allowed_projects=_scope(ctx))
         except PROJECT_GONE:
@@ -613,6 +621,7 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
     ) -> Annotated[CallToolResult, SemanticSearchResult]:
         args = dict(project_id=project_id, query=query, source_id=source_id, limit=limit, offset=offset,
                     library=library)
+        _count(ctx)
         try:
             data = semantic_search_payload(pm, args, allowed_projects=_scope(ctx))
         except PROJECT_GONE:

@@ -220,7 +220,7 @@ def tokens_page(request: Request, created: str = '', first: str = '', error: str
     new_token = request.cookies.get(_NEW_COOKIE, '') if created else ''
     new_info = next((t for t in store.list() if t.id == created), None) if new_token else None
     resp = templates.TemplateResponse(name='tokens.html', request=request, context={
-        'tokens': store.list(), 'roles': ROLES, 'error': error,
+        'tokens': store.list(), 'usage': {t.id: store.usage.summary(t.id) for t in store.list()}, 'roles': ROLES, 'error': error,
         'limit': store.limit(), 'license': store.license.state(),
         'project_options': get_pm().list_projects(),
         'enabled': store.enabled(), 'me': current_user(request),
@@ -267,7 +267,8 @@ def create_token(request: Request, name: str = Form(''), role: str = Form('user'
 def _token_json(info) -> dict:
     return {'id': info.id, 'name': info.name, 'role': info.role,
             'projects': list(info.projects) if info.projects else None,
-            'created_at': info.created_at, 'last_used': info.last_used}
+            'created_at': info.created_at, 'last_used': info.last_used,
+            'usage': tokens().usage.summary(info.id)}
 
 
 @router.get('/api/admin/v1/tokens')
