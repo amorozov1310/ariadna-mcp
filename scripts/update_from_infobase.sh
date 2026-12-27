@@ -787,7 +787,11 @@ confirm_extension_source() {
     [ "$code" = 201 ] && log "Источник-расширение «$sid» создан в проекте"
     { [ "$code" = 200 ] || [ "$code" = 201 ]; } && return 0
     log "ПРЕДУПРЕЖДЕНИЕ: источник для расширения «$name» недоступен (HTTP $code): $(cat "$resp" 2>/dev/null)"
-    [ "$auto" = 1 ] && ui_warn "Расширение «$name» пропущено: Ариадна не дала создать для него источник (подробности в журнале)"
+    if [ "$auto" = 1 ]; then
+        local why
+        why=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")).get("detail"); print(d if isinstance(d,str) else "")' "$resp" 2>/dev/null)
+        ui_warn "Расширение «$name» не передано в Ариадну: ${why:-ответ Ариадны HTTP $code}"
+    fi
     # Явно перечисленные расширения (--extensions) передаются как раньше: источник мог создать администратор.
     [ "$auto" = 1 ] && return 1
     return 0

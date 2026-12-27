@@ -677,6 +677,14 @@ function Test-Python([string]$Exe) {
     return ($LASTEXITCODE -eq 0)
 }
 
+function Get-Sha256([string]$Path) {
+    # Не Get-FileHash: запущенный из PowerShell 7, Windows PowerShell находит чужой модуль и команду не загружает.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($Path)
+    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLower() }
+    finally { $stream.Dispose(); $sha.Dispose() }
+}
+
 function Get-Python {
     # Python собирает разницу (build_delta.py): из PATH, иначе переносной в папке робота. Переносной один раз
     # скачивается из кабинета, которым поставлен робот (config.json рядом с bin), со сверкой SHA-256; в системе
@@ -707,7 +715,7 @@ function Get-Python {
         Write-Log 'Python не найден: скачивается переносной в папку робота'
         $code = Invoke-Curl @('-sS', '-o', $zip, '-w', '%{http_code}', '--connect-timeout', '20', '--max-time', '600', "$portal/downloads/$($python.name)")
         if ($code -ne '200') { throw "HTTP $code" }
-        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower() -ne $want) { throw 'контрольная сумма не совпала' }
+        if ((Get-Sha256 $zip) -ne $want) { throw 'контрольная сумма не совпала' }
         Remove-Item -LiteralPath $new, $own -Recurse -Force -ErrorAction SilentlyContinue
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $new)
@@ -942,7 +950,10 @@ function Confirm-ExtensionSource($Item) {
     if ($code -eq '200' -or $code -eq '201') { return $true }
     $body = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
     Write-Log "ПРЕДУПРЕЖДЕНИЕ: источник для расширения «$($Item.Name)» недоступен (HTTP $code): $body"
-    if ($Item.Auto) { Write-UiWarning "Расширение «$($Item.Name)» пропущено: Ариадна не дала создать для него источник (подробности в журнале)" }
+    $why = ''
+    try { $why = [string]($body | ConvertFrom-Json).detail } catch { }
+    if (-not $why) { $why = "ответ Ариадны HTTP $code" }
+    if ($Item.Auto) { Write-UiWarning "Расширение «$($Item.Name)» не передано в Ариадну: $why" }
     # Явно перечисленные расширения (-Extensions) передаются как раньше: источник мог создать администратор.
     return (-not $Item.Auto)
 }
