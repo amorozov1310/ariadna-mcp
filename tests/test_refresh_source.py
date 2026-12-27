@@ -6,6 +6,7 @@ import io
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -745,6 +746,12 @@ def _portable_python(tmp_path):
     return archive.read_bytes()
 
 
+def test_powershell_robot_does_not_need_get_filehash():
+    """Запущенный из PowerShell 7, Windows PowerShell 5.1 команду Get-FileHash не находит."""
+    text = (Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.ps1').read_text(encoding='utf-8-sig')
+    assert not re.search(r'\(Get-FileHash|= *Get-FileHash', text)
+
+
 @pytest.mark.parametrize('case', ['ok', 'bad-sum', 'blocked', 'no-portal'])
 def test_powershell_robot_brings_portable_python(tmp_path, case):
     """Python на компьютере нет: робот скачивает переносной в свою папку и передаёт разницу;
@@ -821,13 +828,14 @@ def test_powershell_robot_brings_portable_python(tmp_path, case):
     finally:
         httpd.shutdown()
     left = {p.name for p in (robot / 'bin').iterdir()} - {'update_from_infobase.ps1', 'build_delta.py'}
+    log = '\n'.join(p.read_text(encoding='utf-8-sig') for p in (dump / 'logs').glob('update_*.log'))
     if case == 'ok':
-        assert 'python-windows.zip' in first and 'delta' in first and left == {'python'}
+        assert 'python-windows.zip' in first and 'delta' in first and left == {'python'}, log
         assert 'python-windows.zip' not in second and 'delta' in second
     else:
         assert 'delta' not in first + second and first[-1] != 'delta'
         assert ('python-windows.zip' in first) == (case != 'no-portal')
-        assert ('python-windows.zip' in second) == (case == 'bad-sum')
+        assert ('python-windows.zip' in second) == (case == 'bad-sum'), log
         assert left == ({'python.blocked'} if case == 'blocked' else set())
 
 

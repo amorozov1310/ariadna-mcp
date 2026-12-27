@@ -250,7 +250,7 @@ async def refresh_source_delta(request: Request, project_id: str, source_id: str
 # Источники-расширения создаёт сам робот выгрузки (токен проекта, роль user):
 # расширения базы он находит при выгрузке (-AllExtensions). Основная
 # конфигурация и проекты по-прежнему создаются только администратором.
-_MAX_EXTENSION_SOURCES = int(os.environ.get('ARIADNA_MAX_EXTENSION_SOURCES', '50'))
+_MAX_EXTENSION_SOURCES = int(os.environ.get('ARIADNA_MAX_EXTENSION_SOURCES', '200'))
 _MAX_LABEL = 200
 
 
