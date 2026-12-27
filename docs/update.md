@@ -63,7 +63,10 @@
 Скопируйте на машину робота оба файла — `scripts/update_from_infobase.ps1` и
 `scripts/build_delta.py` — в один каталог. Скрипт запускает Python-файл из
 соседнего каталога, поэтому сохраняйте структуру, например:
-`D:\Ariadna\update_from_infobase.ps1` и `D:\Ariadna\build_delta.py`.
+`D:\Ariadna\update_from_infobase.ps1` и `D:\Ariadna\build_delta.py`. Без Python 3
+каждый раз передаётся вся выгрузка. Можно не устанавливать его, а распаковать
+переносной (архив «embeddable package» с python.org) в подкаталог `python` рядом
+со скриптом: `D:\Ariadna\python\python.exe`.
 
 ## 3. Первый запуск — вручную
 
