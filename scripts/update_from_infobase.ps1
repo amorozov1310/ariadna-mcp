@@ -11,7 +11,8 @@
     2. По умолчанию скрипт получает манифест источника и отправляет только
        новые и изменённые файлы; удаления отражаются целевым манифестом.
        -FullTransfer принудительно включает полный ZIP. Если /manifest отвечает
-       404 или Python не установлен, используется полный ZIP автоматически.
+       404 или Python нет, используется полный ZIP автоматически. Робот, поставленный
+       кабинетом, при отсутствии Python скачивает из кабинета переносной — в свою папку.
        -TargetRoot сохраняет режим общей папки с robocopy.
        Макеты (Template.*) не передаются — это больше половины объёма
        выгрузки типовой, — кроме схем компоновки данных: из них Ариадна
@@ -144,7 +145,7 @@ function Fail([int]$Code, [string]$Message, [string]$Hint) {
 # с индикатором ожидания и итог в рамке; технические подробности (пути, ответы сервера,
 # вывод Конфигуратора) — только в журнал. Иначе (Планировщик, cron, перенаправленный
 # вывод, -Plain) — простые строки журнала, как раньше: без анимации, ввод не ждётся.
-# Строки журнала «[шаг] …», «[готово] …», «[внимание] …», «[ошибка] …» — понятные
+# Строки журнала «[шаг] …», «[ход] …» (что делается внутри шага), «[готово] …», «[внимание] …», «[ошибка] …» — понятные
 # пользователю шаги: по ним рисует экран и установщик кабинета, читая журнал робота.
 
 function Get-NitiLogo([bool]$Rich) {
@@ -352,6 +353,12 @@ function Start-UiStep([string]$Text) {
     }).AddArgument($ui)
     $ui.Shell = $ps
     $ui.Handle = $ps.BeginInvoke()
+}
+
+function Update-UiStep([string]$Text) {
+    # Тот же шаг, следующий этап: новый текст, секундомер идёт дальше.
+    Write-Log "[ход] $Text"
+    if ($script:Ui) { $script:Ui.Text = $Text }
 }
 
 function Complete-UiStep([string]$Text, [switch]$Warning) {
@@ -608,7 +615,10 @@ function Invoke-Refresh($Item, [string]$ZipPath) {
               '-F', 'wait=1', '-F', "timeout=$($TimeoutMinutes * 60)",
               '--max-time', "$($TimeoutMinutes * 60 + 600)")
     if ($Token) { $curl += @('-H', "Authorization: Bearer $Token") }
-    if ($ZipPath) { $curl += @('-F', "xml_archive=@$ZipPath;type=application/zip") }
+    if ($ZipPath) {
+        $curl += @('-F', "xml_archive=@$ZipPath;type=application/zip")
+        Update-UiStep "$(Get-ItemLabel $Item): передача $(Format-Size (Get-Item $ZipPath).Length) и индексация на сервере"
+    }
     $status = Invoke-Curl ($curl + $url)
     $body = if (Test-Path $resp) { Get-Content $resp -Raw -Encoding UTF8 } else { '' }
     if ((Test-LostResponse $status) -and $before) {
@@ -659,6 +669,63 @@ function Test-DeltaApplied([string]$Base, [string]$TargetVersion, [long]$Deadlin
     return $false
 }
 
+function Test-Python([string]$Exe) {
+    # Запускается ли: антивирус и правила компании могут запретить, а в WindowsApps лежит заглушка Магазина.
+    # Предупреждения Python в stderr — не отказ (при Stop PowerShell 5.1 счёл бы их ошибкой).
+    $ErrorActionPreference = 'Continue'
+    try { & $Exe -c 'import sys, json, hashlib, zipfile; sys.exit(sys.version_info < (3, 8))' 2>$null | Out-Null } catch { return $false }
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Get-Python {
+    # Python собирает разницу (build_delta.py): из PATH, иначе переносной в папке робота. Переносной один раз
+    # скачивается из кабинета, которым поставлен робот (config.json рядом с bin), со сверкой SHA-256; в системе
+    # ничего не устанавливается. Нет и его — $null: передаётся вся выгрузка, обновление не срывается.
+    if ($script:PythonChecked) { return $script:PythonExe }
+    $script:PythonChecked = $true
+    $script:PythonExe = $null
+    foreach ($cmd in @(Get-Command python.exe -All -ErrorAction SilentlyContinue)) {
+        if ($cmd.Source -notlike '*\WindowsApps\*' -and (Test-Python $cmd.Source)) { $script:PythonExe = $cmd.Source; return $script:PythonExe }
+    }
+    $own = Join-Path $PSScriptRoot 'python'
+    $exe = Join-Path $own 'python.exe'
+    if ((Test-Path -LiteralPath $exe) -and (Test-Python $exe)) { $script:PythonExe = $exe; return $exe }
+    $settings = Join-Path (Split-Path -Parent $PSScriptRoot) 'config.json'
+    if (-not (Test-Path -LiteralPath $settings) -or -not [Environment]::Is64BitOperatingSystem) { return $null }
+    $zip = Join-Path $PSScriptRoot 'python.zip'
+    $new = Join-Path $PSScriptRoot 'python.new'
+    $blocked = Join-Path $PSScriptRoot 'python.blocked'
+    try {
+        $portal = (Get-Content -LiteralPath $settings -Raw -Encoding UTF8 | ConvertFrom-Json).portal
+        if (-not $portal) { return $null }
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $python = (Invoke-RestMethod -Uri "$portal/downloads/manifest.json" -UseBasicParsing -TimeoutSec 30).python
+        $want = ([string]$python.sha256).ToLower()
+        if ($want -notmatch '^[0-9a-f]{64}$' -or [string]$python.name -notmatch '^[A-Za-z0-9._-]+$') { return $null }
+        # Этот же архив уже не запустился здесь (запрет): не скачивать его каждую ночь.
+        if ((Test-Path -LiteralPath $blocked) -and (Get-Content -LiteralPath $blocked -Raw).Trim() -eq $want) { return $null }
+        Write-Log 'Python не найден: скачивается переносной в папку робота'
+        $code = Invoke-Curl @('-sS', '-o', $zip, '-w', '%{http_code}', '--connect-timeout', '20', '--max-time', '600', "$portal/downloads/$($python.name)")
+        if ($code -ne '200') { throw "HTTP $code" }
+        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower() -ne $want) { throw 'контрольная сумма не совпала' }
+        Remove-Item -LiteralPath $new, $own -Recurse -Force -ErrorAction SilentlyContinue
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $new)
+        if (-not (Test-Python (Join-Path $new 'python.exe'))) {
+            Set-Content -LiteralPath $blocked -Value $want -Encoding ASCII
+            throw 'не запускается на этом компьютере (антивирус или правила запуска программ)'
+        }
+        Move-Item -LiteralPath $new -Destination $own
+        Write-Log 'Переносной Python готов: передаются только изменения'
+        $script:PythonExe = $exe
+    } catch {
+        Write-Log "Переносной Python не поставлен: $($_.Exception.Message)"
+    } finally {
+        Remove-Item -LiteralPath $zip, $new -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return $script:PythonExe
+}
+
 function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Deadline = 0) {
     if ($Deadline -eq 0) {
         $script:DeltaStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -682,9 +749,10 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
     } while ($true)
     if ($status -eq '404') { return $false }
     if ($status -ne '200') { Fail 2 "Ошибка получения манифеста: HTTP $status" }
-    $python = Get-Command python.exe -ErrorAction SilentlyContinue
+    $python = Get-Python
     if (-not $python) { return $false }
-    $built = & $python.Source (Join-Path $PSScriptRoot 'build_delta.py') $Item.Dir $manifest $zip $target
+    Update-UiStep "$(Get-ItemLabel $Item): сравнение файлов с Ариадной"
+    $built = & $python (Join-Path $PSScriptRoot 'build_delta.py') $Item.Dir $manifest $zip $target
     if ($LASTEXITCODE -ne 0) { Fail 2 'Не удалось собрать разницу' }
     $changed = try { ($built | Select-Object -Last 1 | ConvertFrom-Json).changed } catch { '?' }
     $baseVersion = (Get-Content $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).version
@@ -699,7 +767,7 @@ function Invoke-DeltaRefresh($Item, [int]$Number, [int]$Attempt = 1, [long]$Dead
     Write-Log ("Источник {0}: передаётся разница — файлов {1}, {2:N1} МБ" -f $Item.Source, $changed,
                ((Get-Item $zip).Length / 1MB))
     $script:Ui_Delta = "изменённых файлов {0}, {1}" -f $changed, (Format-Size (Get-Item $zip).Length)
-    if ($script:Ui) { $script:Ui.Text = "$(Get-ItemLabel $Item): передаются изменения ($script:Ui_Delta)" }
+    Update-UiStep "$(Get-ItemLabel $Item): передаются изменения ($script:Ui_Delta)"
     # reindex=0: Ариадна только применяет разницу; проект переиндексируется один раз в конце.
     $curl = @('-sS', '-o', $resp, '-w', '%{http_code}', '-X', 'POST', '-F', 'reindex=0',
               '-F', 'wait=1', '-F', "base_version=$baseVersion", '-F', "target_manifest=<$target",
@@ -792,7 +860,10 @@ function Invoke-ProjectReindex {
     $poll = if ($env:ARIADNA_POLL_SEC) { [double]$env:ARIADNA_POLL_SEC } else { 5.0 }
     $queueCap = if ($env:ARIADNA_QUEUE_CAP_SEC) { [long]$env:ARIADNA_QUEUE_CAP_SEC * 1000 } else { 21600000 }
     if ($env:ARIADNA_TIMEOUT_SEC) { $limit = [long]$env:ARIADNA_TIMEOUT_SEC * 1000 }
-    $queuedMs = 0; $tick = $sw.ElapsedMilliseconds; $lastPos = $null
+    $queuedMs = 0; $tick = $sw.ElapsedMilliseconds; $lastPos = $null; $lastStage = ''
+    $stages = @{ scanning = 'просмотр файлов'; metadata = 'метаданные'; bsl = 'модули'; bsl_full = 'модули'
+                 factory_functions = 'модули'; resolving = 'связи вызовов'; cards = 'поиск по описанию'
+                 platform_check = 'проверка вызовов платформы'; base = 'сравнение с типовой' }
     while ($true) {
         Start-Sleep -Milliseconds ([int]($poll * 1000))
         $now = $sw.ElapsedMilliseconds
@@ -808,6 +879,14 @@ function Invoke-ProjectReindex {
             if ($queuedMs -ge $queueCap) {
                 Fail 2 ("Переиндексация стоит в очереди Ариадны дольше {0} ч; останавливаюсь. Запустите робота позже" -f [int]($queueCap / 3600000))
             }
+        }
+        if ($state -and $stages.ContainsKey([string]$state.progress_phase)) {
+            # Этап и доля — строкой не чаще, чем через 10 %.
+            $stage = $stages[[string]$state.progress_phase]
+            if ([long]$state.progress_total -gt 0 -and $state.progress_phase -like 'bsl*') {
+                $stage += " $([Math]::Min(100, [Math]::Floor(10 * [long]$state.progress_current / [long]$state.progress_total) * 10)) %"
+            }
+            if ($stage -ne $lastStage) { $lastStage = $stage; Update-UiStep "Обновление индекса Ариадны: $stage" }
         }
         $tick = $now
         $active = $now - $queuedMs
@@ -927,6 +1006,7 @@ foreach ($item in $Items) {
         if (Invoke-DeltaRefresh $item $n) { continue }
         Write-Log 'Полная передача: манифест недоступен или нет Python'
         $zip = Join-Path $DumpDir ("upload_{0}.zip" -f $n)
+        Update-UiStep "$(Get-ItemLabel $item): упаковка файлов"
         New-SlimZip $item.Dir $zip
         Invoke-Refresh $item $zip
         Remove-Item $zip -ErrorAction SilentlyContinue
@@ -935,6 +1015,7 @@ foreach ($item in $Items) {
         # в Windows PowerShell 5.1 получает аргументы в кодировке ANSI.
         $zip = Join-Path $DumpDir ("upload_{0}.zip" -f $n)
         Write-Log "Архив для передачи: $zip"
+        Update-UiStep "$(Get-ItemLabel $item): упаковка файлов"
         New-SlimZip $item.Dir $zip
         Write-Log ("Передача {0:N0} МБ в Ариадну" -f ((Get-Item $zip).Length / 1MB))
         Invoke-Refresh $item $zip

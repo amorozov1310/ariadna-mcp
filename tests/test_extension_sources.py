@@ -329,6 +329,7 @@ def test_powershell_robot_logs_user_steps_in_plain_mode(tmp_path):
         server.close()
     assert proc.returncode == 0, out
     assert '[шаг] Основная конфигурация: отправка изменений в Ариадну' in out
+    assert '[ход] Основная конфигурация: упаковка файлов' in out and '[ход] Основная конфигурация: передача 1 КБ и индексация' in out
     assert '[готово] Расширение «РасширениеКлиента»: передано и проиндексировано' in out
     assert b'\x1b' not in proc.stdout and proc.stdout.strip()[:2].isdigit()
 
@@ -357,6 +358,7 @@ def test_bash_robot_prints_plain_steps_without_terminal(tmp_path):
         server.close()
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert '[шаг] Основная конфигурация: отправка изменений в Ариадну' in proc.stdout
+    assert '[ход] Основная конфигурация: упаковка файлов' in proc.stdout
     assert '[готово] Расширение «РасширениеКлиента»: передано и проиндексировано' in proc.stdout
     assert '\x1b' not in proc.stdout and '╭' not in proc.stdout
 

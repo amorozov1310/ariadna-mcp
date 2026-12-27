@@ -137,7 +137,7 @@ fail() {
 # с индикатором ожидания и итог в рамке; технические подробности (пути, ответы сервера,
 # вывод Конфигуратора, сообщения curl) — только в журнал. Иначе (cron, systemd,
 # перенаправленный вывод, --plain) — простые строки журнала, как раньше: без анимации.
-# Строки журнала «[шаг] …», «[готово] …», «[внимание] …», «[ошибка] …» — понятные
+# Строки журнала «[шаг] …», «[ход] …» (что делается внутри шага), «[готово] …», «[внимание] …», «[ошибка] …» — понятные
 # пользователю шаги: по ним рисует экран и установщик кабинета.
 
 niti_logo() {
@@ -286,7 +286,8 @@ ui_step() {  # новый шаг: в журнал — «[шаг]», на экр�
     ui_spin_start
 }
 
-ui_retext() {  # другой текст текущего шага (секундомер идёт дальше)
+ui_retext() {  # следующий этап того же шага: новый текст, секундомер идёт дальше
+    log "[ход] $1"
     [ "$UI" = 1 ] && [ -n "$UI_PID" ] || return 0
     ui_stop; UI_TEXT="$1"; ui_spin_start
 }
@@ -539,7 +540,10 @@ refresh() {
     local curl_args=(-sS -o "$resp" -w '%{http_code}' -X POST -F wait=1 -F "timeout=$((TIMEOUT_MIN * 60))"
                      --max-time $((TIMEOUT_MIN * 60 + 600)))
     [ -n "${ARIADNA_TOKEN:-}" ] && curl_args+=(-H "Authorization: Bearer $ARIADNA_TOKEN")
-    [ -n "$archive" ] && curl_args+=(-F "xml_archive=@$archive;type=application/gzip")
+    if [ -n "$archive" ]; then
+        curl_args+=(-F "xml_archive=@$archive;type=application/gzip")
+        ui_retext "$(item_label): передача $(format_size "$(stat -c %s "$archive")") и индексация на сервере"
+    fi
     local status
     status="$(curl "${curl_args[@]}" "$url")" || status="${status:-000}"
     if lost_response "$status" && [ -n "$before" ]; then
@@ -600,6 +604,7 @@ delta_refresh() {
     fi
     [ "$get_status" = 200 ] || fail 2 "Ошибка получения манифеста: HTTP $get_status: $(cat "$manifest")"
     local built
+    ui_retext "$(item_label): сравнение файлов с Ариадной"
     built="$(python3 "$(dirname "$0")/build_delta.py" "$dir" "$manifest" "$archive" "$target")" \
         || fail 2 'Не удалось собрать разницу'
     local base_version target_version
@@ -701,17 +706,17 @@ project_reindex() {
     # Время в очереди Ариадны (progress_phase=queued) в таймаут не входит: он считает только
     # саму индексацию. Старая Ариадна полей очереди не шлёт — тогда всё как раньше.
     local poll="${ARIADNA_POLL_SEC:-5}" queue_cap="${ARIADNA_QUEUE_CAP_SEC:-21600}"
-    local queued=0 tick=$SECONDS now qinfo phase pos last_pos='' active
+    local queued=0 tick=$SECONDS now qinfo phase pos pct last_pos='' active stage last_stage=''
     [ -n "${ARIADNA_TIMEOUT_SEC:-}" ] && limit="$ARIADNA_TIMEOUT_SEC"
     while :; do
         sleep "$poll"
         now=$SECONDS
         status="$(project_state status)"
         [ -n "$status" ] && [ "$status" != indexing ] && break
-        phase='' pos=''
+        phase='' pos='' pct=''
         if [ -n "$status" ]; then
-            qinfo="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); p=d.get("queue_position"); print(d.get("progress_phase") or "-", p if isinstance(p,int) and not isinstance(p,bool) else "-")' "$LOG_DIR/project_status.json" 2>/dev/null)" || qinfo=''
-            phase="${qinfo%% *}" pos="${qinfo#* }"
+            qinfo="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); p=d.get("queue_position"); t=int(d.get("progress_total") or 0); print(d.get("progress_phase") or "-", p if isinstance(p,int) and not isinstance(p,bool) else "-", min(100, 10*int(d.get("progress_current") or 0)//t*10) if t>0 else "-")' "$LOG_DIR/project_status.json" 2>/dev/null)" || qinfo=''
+            read -r phase pos pct <<< "$qinfo"
         fi
         if [ "$phase" = queued ]; then
             queued=$((queued + now - tick))
@@ -720,6 +725,21 @@ project_reindex() {
                 ui_note "Ариадна: в очереди на переиндексацию, позиция $pos"
             fi
             [ "$queued" -ge "$queue_cap" ] && fail 2 "Переиндексация стоит в очереди Ариадны дольше $((queue_cap / 3600)) ч; останавливаюсь. Запустите робота позже"
+        fi
+        stage=''
+        case "$phase" in
+            scanning) stage='просмотр файлов' ;;
+            metadata) stage='метаданные' ;;
+            bsl|bsl_full|factory_functions) stage='модули'
+                [[ "$phase" == bsl* ]] && [ "${pct:--}" != - ] && stage="$stage $pct %" ;;
+            resolving) stage='связи вызовов' ;;
+            cards) stage='поиск по описанию' ;;
+            platform_check) stage='проверка вызовов платформы' ;;
+            base) stage='сравнение с типовой' ;;
+        esac
+        if [ -n "$stage" ] && [ "$stage" != "$last_stage" ]; then
+            last_stage="$stage"
+            ui_retext "Обновление индекса Ариадны: $stage"
         fi
         tick=$now
         active=$((now - start - queued))
@@ -796,12 +816,14 @@ for item in "${ITEMS[@]}"; do
         if delta_refresh "$sid" "$dir" "$n"; then continue; fi
         archive="$DUMP_DIR/upload_$n.tar.gz"
         log "Полная передача: манифест недоступен или нет Python"
+        ui_retext "$(item_label): упаковка файлов"
         slim_tar "$archive" "$dir"
         refresh "$sid" "$archive"
         rm -f "$archive"
     else
         archive="$DUMP_DIR/upload_$n.tar.gz"
         log "Архив для передачи: $archive"
+        ui_retext "$(item_label): упаковка файлов"
         slim_tar "$archive" "$dir"
         log "Передача $(( $(stat -c %s "$archive") / 1048576 )) МБ в Ариадну"
         refresh "$sid" "$archive"

@@ -732,6 +732,105 @@ def test_powershell_robot_recovers_when_upload_response_is_lost(tmp_path):
         server.close()
 
 
+def _portable_python(tmp_path):
+    """Архив с самостоятельным python.exe (запускатель venv и pyvenv.cfg рядом) — вместо настоящего переносного."""
+    import sys
+    import zipfile
+    env = tmp_path / 'venv'
+    subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(env)], check=True, timeout=120)
+    archive = tmp_path / 'portable.zip'
+    with zipfile.ZipFile(archive, 'w') as zf:
+        zf.write(env / 'Scripts' / 'python.exe', 'python.exe')
+        zf.write(env / 'pyvenv.cfg', 'pyvenv.cfg')
+    return archive.read_bytes()
+
+
+@pytest.mark.parametrize('case', ['ok', 'bad-sum', 'blocked', 'no-portal'])
+def test_powershell_robot_brings_portable_python(tmp_path, case):
+    """Python на компьютере нет: робот скачивает переносной в свою папку и передаёт разницу;
+    не вышло — передаёт всю выгрузку, запуск успешен. Запрещённый архив второй раз не качается."""
+    import hashlib
+    import http.server
+    import threading
+    if os.name != 'nt' or shutil.which('powershell.exe') is None or shutil.which('curl.exe') is None:
+        pytest.skip('нужны Windows PowerShell и curl.exe')
+    archive = _portable_python(tmp_path)
+    if case == 'blocked':
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as zf:
+            zf.writestr('python.exe', b'not a program')
+        archive = buf.getvalue()
+    calls = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, body, status=200):
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            calls.append(self.path)
+            if self.path == '/downloads/manifest.json':
+                digest = '0' * 64 if case == 'bad-sum' else hashlib.sha256(archive).hexdigest()
+                self._send(json.dumps({'files': {}, 'python': {'name': 'python-windows.zip', 'sha256': digest}}).encode())
+            elif self.path == '/downloads/python-windows.zip':
+                self._send(archive)
+            elif self.path.endswith('/manifest'):
+                self._send(json.dumps({'version': 'v0', 'templates': 'dcs', 'files': {}}).encode())
+            else:
+                self._send(b'{"status": "ready"}')
+
+        def do_POST(self):
+            calls.append(self.path)
+            self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            self._send(json.dumps({'status': 'applied' if self.path.endswith('/delta') else 'ready', 'duration_sec': 1,
+                                   'index': {'total_modules': 1, 'total_procedures': 1}}).encode())
+
+    httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{httpd.server_address[1]}'
+    robot = tmp_path / 'Робот базы'
+    (robot / 'bin').mkdir(parents=True)
+    for name in ('update_from_infobase.ps1', 'build_delta.py'):
+        shutil.copy(Path(__file__).parent.parent / 'scripts' / name, robot / 'bin' / name)
+    if case != 'no-portal':
+        (robot / 'config.json').write_text(json.dumps({'portal': url}), encoding='utf-8')
+    system = Path(os.environ['SystemRoot']) / 'System32'
+    env = {**os.environ, 'PATH': f'{system};{system / "WindowsPowerShell" / "v1.0"}'}
+    dump = _robot_dump(tmp_path)
+
+    def run():
+        calls.clear()
+        proc = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                               str(robot / 'bin' / 'update_from_infobase.ps1'), '-SkipDump', '-DumpDir', str(dump),
+                               '-AriadnaUrl', url, '-Project', 'p', '-TimeoutMinutes', '2', '-SkipPlatformHelp'],
+                              capture_output=True, timeout=300, env=env)
+        out = proc.stdout.decode('utf-8', 'replace') + proc.stderr.decode('utf-8', 'replace')
+        assert proc.returncode == 0, out
+        return [c.rsplit('/', 1)[-1] for c in calls]
+
+    try:
+        first, second = run(), run()
+    finally:
+        httpd.shutdown()
+    left = {p.name for p in (robot / 'bin').iterdir()} - {'update_from_infobase.ps1', 'build_delta.py'}
+    if case == 'ok':
+        assert 'python-windows.zip' in first and 'delta' in first and left == {'python'}
+        assert 'python-windows.zip' not in second and 'delta' in second
+    else:
+        assert 'delta' not in first + second and first[-1] != 'delta'
+        assert ('python-windows.zip' in first) == (case != 'no-portal')
+        assert ('python-windows.zip' in second) == (case == 'bad-sum')
+        assert left == ({'python.blocked'} if case == 'blocked' else set())
+
+
 def test_bash_robot_recovers_when_upload_response_is_lost(tmp_path):
     if os.name == 'nt' or shutil.which('bash') is None or shutil.which('python3') is None \
             or shutil.which('curl') is None:
