@@ -1225,7 +1225,9 @@ try {
     Start-Sleep -Milliseconds 1500
     $text = New-Object Text.StringBuilder 200; $read = [uint32]0
     [void][Screen]::ReadConsoleOutputCharacterW([Screen]::GetStdHandle(-11), $text, 60, [uint32]([Console]::CursorTop -shl 16), [ref]$read)
-    [IO.File]::WriteAllText($out, "$($script:Ui.Shell.InvocationStateInfo.State)|$($text.ToString())|$($script:Ui.Shell.InvocationStateInfo.Reason)")
+    # Консоль не ставит нулевой знак в конце: дальше $read знаков в буфере мусор.
+    $line = $text.ToString(); $line = $line.Substring(0, [Math]::Min([int]$read, $line.Length))
+    [IO.File]::WriteAllText($out, "$($script:Ui.Shell.InvocationStateInfo.State)|$line|$($script:Ui.Shell.InvocationStateInfo.Reason)")
     Stop-UiSpinner
 } catch { [IO.File]::WriteAllText($out, "FAIL $_ $($_.ScriptStackTrace)") }
 '''.replace('__OUT__', str(out)).replace('__SCRIPT__', str(Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.ps1')), encoding='utf-8-sig')
