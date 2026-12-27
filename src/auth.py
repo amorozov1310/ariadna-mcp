@@ -236,6 +236,8 @@ class TokenStore:
         self.license = LicenseStore(data_dir)
         from .web_sessions import WebSessions
         self.sessions = WebSessions(data_dir)
+        from .token_usage import TokenUsage
+        self.usage = TokenUsage(data_dir)
 
     def initialize(self) -> None:
         """Проверить файл при старте процесса, до запуска серверов."""
@@ -592,6 +594,7 @@ class MCPAuthMiddleware:
             await send({'type': 'http.response.body', 'body': body})
             return
         scope['ariadna_user'] = user
+        scope['ariadna_usage'] = self.store.usage     # вызовы инструментов считает server.py
         return await self.app(scope, receive, send)
 
 

@@ -140,7 +140,7 @@
     <table class="detail-table">
         <thead><tr>
             <th scope="col">Владелец</th><th scope="col">Роль</th><th scope="col">Проекты</th><th scope="col">Создан</th>
-            <th scope="col">Последний вход</th><th scope="col"><span class="visually-hidden">Действия</span></th>
+            <th scope="col">Последний вход</th><th scope="col">Запросы агентов за 30 дней</th><th scope="col"><span class="visually-hidden">Действия</span></th>
         </tr></thead>
         <tbody>
         {% for t in tokens %}
@@ -151,6 +151,9 @@
             <td>{% if t.projects %}<span class="mono">{{ t.projects|join(', ') }}</span>{% else %}<span class="text-muted">все</span>{% endif %}</td>
             <td class="text-muted">{{ t.created_at|dt }}</td>
             <td class="text-muted">{{ t.last_used|dt if t.last_used else '—' }}</td>
+            {% set u = usage[t.id].total %}
+            <td class="text-muted">{% if u.calls %}{{ u.calls }}, сегодня {{ usage[t.id].today.calls }}<br>
+                одновременно до: адресов {{ u.peak_addresses }}, подключений {{ u.peak_sessions }}{% else %}—{% endif %}</td>
             <td class="row-actions">
                 <form method="post" action="/api/admin/tokens/{{ t.id }}/revoke"
                       data-confirm="{% if mine %}Это ваш токен: после отзыва вы сразу выйдете и войти с ним больше не сможете. Отозвать?{% else %}Отозвать токен «{{ t.name }}»? {{ t.name }} больше не сможет войти, агенты с этим токеном перестанут работать.{% endif %}"
