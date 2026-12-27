@@ -102,6 +102,10 @@ $ErrorActionPreference = 'Stop'
 $LogDir = Join-Path $DumpDir 'logs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $RunLog = Join-Path $LogDir ("update_{0:yyyyMMdd_HHmmss}.log" -f (Get-Date))
+# Журналы и манифесты прошлых запусков старше 30 дней — удалить; чужие файлы в каталоге не трогаем.
+Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^(update_\d{8}_\d{6}\.log|(manifest|target)_\d+\.json)$' -and $_.LastWriteTime -lt (Get-Date).AddDays(-30) } |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 
 function Write-Log([string]$Message) {
     # Журнал — всегда; на экран — только в простом режиме (в режиме помощника экран рисуют шаги).
@@ -182,7 +186,9 @@ if (Test-FancyConsole) {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
     # Индикатор крутится в отдельном потоке; пустой runspace открывается один раз и быстро
     # (полный в PowerShell 5.1 открывается секундами).
-    $script:Ui.Runspace = [runspacefactory]::CreateRunspace([Management.Automation.Runspaces.InitialSessionState]::Create())
+    $session = [Management.Automation.Runspaces.InitialSessionState]::Create()
+    $session.LanguageMode = 'FullLanguage'      # у пустого состояния по умолчанию NoLanguage: скрипт индикатора не запустился бы
+    $script:Ui.Runspace = [runspacefactory]::CreateRunspace($session)
     $script:Ui.Runspace.Open()
     # Щелчок мышью в окне включает режим выделения, и Windows останавливает вывод скрипта до Esc —
     # кажется, что всё зависло. На время работы выделение выключаем, в Close-Ui возвращаем.

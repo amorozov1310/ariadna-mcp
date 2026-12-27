@@ -1197,3 +1197,69 @@ def test_robot_gives_up_on_endless_queue(tmp_path):
     code, log = _run_queue_robot(tmp_path, None, {**_QUEUE_ENV, 'ARIADNA_QUEUE_CAP_SEC': '3'},
                                  [{**_QUEUED, 'queue_position': 1}])
     assert code == 2 and 'стоит в очереди Ариадны' in log, log
+
+
+def test_powershell_spinner_is_drawn_in_real_console(tmp_path):
+    """Индикатор шага рисует отдельный поток PowerShell; его сбой не виден, а окно выглядит зависшим.
+    Поэтому проверяется настоящая консоль: поток жив, а в строке экрана — текст шага."""
+    import os
+    import subprocess
+    if os.name != 'nt' or shutil.which('powershell.exe') is None:
+        pytest.skip('нужны Windows и Windows PowerShell')
+    out, harness = tmp_path / 'screen.txt', tmp_path / 'h.ps1'
+    harness.write_text(r'''
+$out = '__OUT__'
+try {
+    $ast = [Management.Automation.Language.Parser]::ParseFile('__SCRIPT__', [ref]$null, [ref]$null)
+    foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
+    function Test-FancyConsole { $true }
+    function Write-Log { }
+    $script:Ui = $null
+    $init = $ast.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^if \((Test-FancyConsole|\$Fancy)' } | Select-Object -First 1
+    . ([scriptblock]::Create($init.Extent.Text))
+    Add-Type -Namespace '' -Name Screen -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int h);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool ReadConsoleOutputCharacterW(IntPtr h, System.Text.StringBuilder s, uint n, uint xy, out uint r);
+'@
+    Start-UiStep 'PROBE-STEP'
+    Start-Sleep -Milliseconds 1500
+    $text = New-Object Text.StringBuilder 200; $read = [uint32]0
+    [void][Screen]::ReadConsoleOutputCharacterW([Screen]::GetStdHandle(-11), $text, 60, [uint32]([Console]::CursorTop -shl 16), [ref]$read)
+    [IO.File]::WriteAllText($out, "$($script:Ui.Shell.InvocationStateInfo.State)|$($text.ToString())|$($script:Ui.Shell.InvocationStateInfo.Reason)")
+    Stop-UiSpinner
+} catch { [IO.File]::WriteAllText($out, "FAIL $_ $($_.ScriptStackTrace)") }
+'''.replace('__OUT__', str(out)).replace('__SCRIPT__', str(Path(__file__).parent.parent / 'scripts' / 'update_from_infobase.ps1')), encoding='utf-8-sig')
+    hidden = subprocess.STARTUPINFO()
+    hidden.dwFlags, hidden.wShowWindow = subprocess.STARTF_USESHOWWINDOW, 0
+    subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(harness)],
+                   timeout=90, creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=hidden)
+    state = out.read_text(encoding='utf-8')
+    assert state.startswith('Running|') and 'PROBE-STEP' in state, state
+
+
+@pytest.mark.parametrize('kind', ['ps1', 'sh'])
+def test_robot_removes_own_old_logs(tmp_path, kind):
+    """Журналы робота старше 30 дней удаляются, свежие и чужие файлы остаются."""
+    import time
+    text = (Path(__file__).parent.parent / 'scripts' / f'update_from_infobase.{kind}').read_text(encoding='utf-8-sig')
+    logs = tmp_path / 'logs'
+    logs.mkdir()
+    old = ['update_20260101_030000.log', 'manifest_7.json', 'target_7.json', 'run.log', 'update_заметки.log']
+    for name in old + ['update_20261220_030000.log']:
+        (logs / name).write_text('x', encoding='utf-8')
+    for name in old:
+        os.utime(logs / name, (time.time() - 40 * 86400,) * 2)
+    if kind == 'ps1':
+        if shutil.which('powershell.exe') is None:
+            pytest.skip('нужен Windows PowerShell')
+        start = text.index('Get-ChildItem -LiteralPath $LogDir -File')
+        script = tmp_path / 'c.ps1'
+        script.write_text(f"$LogDir = '{logs}'\n" + text[start:text.index('function ', start)], encoding='utf-8-sig')
+        run = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)]
+    else:
+        if os.name == 'nt':
+            pytest.skip('проверяется на Linux')
+        start = text.index('find "$LOG_DIR" -maxdepth 1')
+        run = ['bash', '-c', f"LOG_DIR='{logs}'\n" + text[start:text.index('|| true', start) + 7]]
+    subprocess.run(run, check=True, timeout=60)
+    assert {p.name for p in logs.iterdir()} == {'run.log', 'update_заметки.log', 'update_20261220_030000.log'}

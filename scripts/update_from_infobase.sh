@@ -100,6 +100,9 @@ ARIADNA_URL="${ARIADNA_URL%/}"
 LOG_DIR="$DUMP_DIR/logs"
 mkdir -p "$LOG_DIR" || exit 3
 RUN_LOG="$LOG_DIR/update_$(date +%Y%m%d_%H%M%S).log"
+# Журналы и манифесты прошлых запусков старше 30 дней — удалить; чужие файлы в каталоге не трогаем.
+find "$LOG_DIR" -maxdepth 1 -type f \( -name 'update_[0-9]*_[0-9]*.log' -o -name 'manifest_[0-9]*.json' -o -name 'target_[0-9]*.json' \) \
+    -mtime +30 -delete 2>/dev/null || true
 
 c_acc='' c_green='' c_red='' c_yellow='' c_dim='' c_white='' c_blink='' c_bold='' c_off=''
 log() {
