@@ -54,6 +54,7 @@ INSTRUCTIONS = """\
 
 Типовой порядок:
 - синтаксис методов, функций и типов платформы: platform_help (project_id выбирает версию проекта);
+- как пользователю что-то сделать или настроить в программе: config_help (встроенная справка);
 - объект конфигурации: search_metadata → get_object_details(full_name из выдачи);
 - «где используется справочник/документ как тип реквизита»: find_references;
 - процедура: search_procedures → get_procedure_context (объявление, описание, кто вызывает
@@ -401,6 +402,25 @@ def create_mcp_server(pm: ProjectManager) -> 'MCPServer | None':
     ) -> str:
         return run(ctx, 'find_references', project_id=project_id, object_name=object_name,
                     source_id=source_id, limit=limit, offset=offset, library=library)
+
+    @mcp.tool(
+        description="Встроенная справка конфигурации — тексты разработчиков для пользователя: как "
+                     "заполнить документ, где включить настройку, что значит поле или кнопка. Ищет "
+                     "вопросом по справке объектов и форм; имя страницы из выдачи в query — страница целиком. "
+                     "О методах платформы — platform_help.",
+        annotations=_READ_ONLY,
+    )
+    def config_help(
+        ctx: Context,
+        query: Annotated[str, Field(description="Вопрос своими словами или имя: Документ.АвансовыйОтчет, "
+                                                "Справочник.Склады.Форма.ФормаЭлемента")],
+        project_id: Annotated[str | None, Field(description=_PID)] = None,
+        source_id: Annotated[str | None, Field(description=_SID)] = None,
+        limit: Annotated[int, Field(description=_LIMIT)] = 5,
+        offset: Annotated[int, Field(description=_OFFSET)] = 0,
+    ) -> str:
+        return run(ctx, 'config_help', project_id=project_id, query=query, source_id=source_id,
+                    limit=limit, offset=offset)
 
     @mcp.tool(
         description="Сырьё для знаний о базе. kind=Отчет (по умолчанию) — отчёты, у которых есть "

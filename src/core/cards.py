@@ -119,6 +119,10 @@ _PREFIXES = ('пере', 'пред', 'под', 'при', 'раз', 'рас', 'в
 _CYRILLIC = re.compile(r'^[а-яё]+$')
 
 
+# «Настроить» — не «на» + «строить»: иначе вопрос о настройке находит строительство.
+_WHOLE = ('настро',)
+
+
 def word_roots(word: str) -> set[str]:
     """Корни слова (пусто для коротких и некириллических)."""
     word = word.lower()
@@ -127,7 +131,7 @@ def word_roots(word: str) -> set[str]:
     roots = {word[:ROOT_LEN]}
     for prefix in _PREFIXES:
         rest = word[len(prefix):]
-        if word.startswith(prefix) and len(rest) >= _MIN_ROOTED:
+        if word.startswith(prefix) and len(rest) >= _MIN_ROOTED and not word.startswith(_WHOLE):
             roots.add(rest[:ROOT_LEN])
             break
     return roots
@@ -449,8 +453,9 @@ def card_fts_terms(text: str, max_terms: int = 24) -> list[str]:
     должен растворяться в «запис»."""
     words = []
     for w in _WORD.findall(text.lower()):
-        if w not in words:
-            words.append(w)
+        for v in (w, w.replace('ё', 'е')):      # «расчёт» в вопросе — «Расчет» в именах
+            if v not in words:
+                words.append(v)
     long_words = [w for w in words if len(w) >= 3]
     words = long_words or [w for w in words if len(w) > 1]
     words = [w for w in words if w not in QUERY_STOPWORDS] or words

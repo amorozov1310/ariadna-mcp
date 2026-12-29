@@ -513,6 +513,8 @@ def parse_xml_dump(xml_root: str | Path) -> tuple[ConfigInfo, list[MetadataObjec
 
     def with_help(obj: MetadataObject, obj_dir: Path) -> MetadataObject:
         obj.help_text = read_help(obj_dir)
+        for form in obj.forms:
+            form.help_text = read_help(obj_dir / 'Forms' / form.name)
         return obj
 
     def child_objects(child) -> list[MetadataObject]:

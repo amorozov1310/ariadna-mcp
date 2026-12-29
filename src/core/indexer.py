@@ -15,6 +15,7 @@ from pathlib import Path
 from datetime import datetime
 
 from .code_fingerprints import bundled_fingerprints
+from .config_help import save_pages
 from .db import Database
 from .register_info import object_properties
 from .knowledge_sources import query_refs
@@ -61,7 +62,7 @@ class Indexer:
 
     # Меняется вместе с тем, как index_metadata записывает объект: старые
     # отпечатки перестают совпадать, и объекты перезаписываются.
-    METADATA_WRITE_VERSION = 3      # 2: справка (object_help_fts); 3: запросы схем отчётов (object_queries)
+    METADATA_WRITE_VERSION = 4      # 2: справка (object_help_fts); 3: запросы схем отчётов (object_queries); 4: help_pages
 
     @staticmethod
     @functools.cache
@@ -175,6 +176,7 @@ class Indexer:
             conn.execute("DELETE FROM object_help_fts WHERE rowid=?", (obj_id,))
             if obj.help_text:
                 conn.execute("INSERT INTO object_help_fts (rowid, text) VALUES (?, ?)", (obj_id, obj.help_text))
+            save_pages(conn, obj_id, obj)
             conn.execute("DELETE FROM object_queries WHERE object_id=?", (obj_id,))
             conn.execute("DELETE FROM object_query_refs WHERE object_id=?", (obj_id,))
             if obj.dcs_queries:

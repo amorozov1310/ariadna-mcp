@@ -4698,6 +4698,7 @@ class ProjectManager:
             conn.execute(f"DELETE FROM subsystem_content WHERE subsystem_id IN ({placeholders})", obj_ids)
             conn.execute(f"DELETE FROM object_properties WHERE object_id IN ({placeholders})", obj_ids)
             conn.execute(f"DELETE FROM object_help_fts WHERE rowid IN ({placeholders})", obj_ids)
+            conn.execute(f"DELETE FROM help_pages WHERE object_id IN ({placeholders})", obj_ids)
             conn.execute(f"DELETE FROM object_queries WHERE object_id IN ({placeholders})", obj_ids)
             conn.execute(f"DELETE FROM object_query_refs WHERE object_id IN ({placeholders})", obj_ids)
         conn.execute("DELETE FROM metadata_objects WHERE source_id=?", (source_id,))

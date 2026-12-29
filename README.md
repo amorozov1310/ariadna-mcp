@@ -193,7 +193,7 @@ claude mcp add --transport http --scope user ariadna http://127.0.0.1:19879/mcp
 читает** — конфигурация, положенная туда, молча игнорируется.
 
 Проверка: в Claude Code команда `/mcp` показывает `ariadna` со статусом
-connected и 29 инструментами.
+connected и 30 инструментами.
 
 **Cursor** — `.cursor/mcp.json` в проекте или `~/.cursor/mcp.json`:
 
@@ -368,7 +368,7 @@ MCP_HTTP_HOST_PORT=33002 WEB_HOST_PORT=33001 docker compose up -d
 
 ## MCP Tools
 
-29 инструментов. Все, кроме `reindex`, `remove_source`, `add_glossary_term` и
+30 инструментов. Все, кроме `reindex`, `remove_source`, `add_glossary_term` и
 `remove_glossary_term`, только читают
 (помечены `readOnlyHint`), `remove_source` помечен `destructiveHint`. На
 сервере с токенами удалить источник (`remove_source` с `confirm=true`) может
@@ -394,6 +394,7 @@ MCP_HTTP_HOST_PORT=33002 WEB_HOST_PORT=33001 docker compose up -d
 | `get_procedure_code`| Код процедуры с номерами строк                    |
 | `get_module_outline`| Оглавление модуля без чтения кода                 |
 | `get_call_tree`     | Кто вызывает (`direction="up"`) / что вызывает (`"down"`) |
+| `config_help` | Встроенная справка конфигурации: как заполнить, где включить, что значит поле. Поиск вопросом по справке объектов и форм; имя страницы — текст целиком |
 | `platform_help` | Синтаксис, параметры и описание методов, функций и типов платформы. Для языка запросов укажите `kind="query"` |
 | `search_code`       | Строка внутри кода: запросы, присваивания, комментарии |
 | `semantic_search_code` | Процедура по описанию своими словами; ответ — текст и `structuredContent` с режимом поиска, строками и отпечатками |
@@ -551,9 +552,9 @@ python scripts/live_check.py --project demo
 запущенного сервера. `live_check.py` проверяет сервер по сети — так, как его
 видят агент (MCP, streamable HTTP) и браузер (Web UI):
 
-- регрессия: версия, 29 инструментов, ошибки, проверка `Host`/`Origin`;
+- регрессия: версия, 30 инструментов, ошибки, проверка `Host`/`Origin`;
 - индексация: сразу после `reindex` статус `indexing`, затем `ready`;
-- playground против MCP: для всех 29 инструментов ответы совпадают;
+- playground против MCP: для всех 30 инструментов ответы совпадают;
 - пересоздание и удаление проекта под нагрузкой MCP и Web UI (ни одного 500,
   только «not found»/«проект удалён»);
 - стресс: создание и удаление проектов рядом с чтением реестра;
