@@ -42,6 +42,7 @@ class AttributeInfo:
 class FormInfo:
     name: str = ''
     synonym: str = ''
+    help_text: str = ''     # справка формы (Forms/<Имя>/Ext/Help), текстом
 
 
 @dataclass

@@ -48,6 +48,7 @@ CASES = {
     'get_module_outline': {'module_name': 'ЦеныСервер'},
     'get_call_tree': {'procedure_name': 'РассчитатьЦену', 'direction': 'up', 'depth': '2'},
     'platform_help': {'query': 'СтрНайти'},
+    'config_help': {'query': 'как заполнить номенклатуру'},
     'search_code': {'query': 'Возврат'},
     'semantic_search_code': {'query': 'расчет цены со скидкой', 'limit': '3'},
     'diagnose_index': {},
@@ -152,7 +153,7 @@ def _play(client, tool: str, params: dict) -> dict:
 
 def test_cases_cover_every_mcp_tool():
     assert set(CASES) == set(_schemas())
-    assert len(CASES) == 29
+    assert len(CASES) == 30
 
 
 def test_mcp_and_web_use_only_index_after_export_moves(web, tmp_path, monkeypatch):

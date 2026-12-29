@@ -328,7 +328,7 @@ CALL_TREE_MAX_DEPTH = 10
 CALL_TREE_MAX_NODES = 2000
 _PAGED_TOOLS = ('search_metadata', 'search_attributes', 'find_references', 'list_objects',
                 'search_procedures', 'search_code', 'diff_from_base', 'update_conflicts',
-                'find_broken_calls', 'check_changes', 'knowledge_sources', 'platform_help', 'check_platform_calls')
+                'find_broken_calls', 'check_changes', 'knowledge_sources', 'platform_help', 'check_platform_calls', 'config_help')
 
 # Сколько процедур «Missing from index» показывает diagnose_index: на большой
 # конфигурации их тысячи, а для диагностики хватает первых.
@@ -875,6 +875,24 @@ def _execute_tool(pm: ProjectManager, tool: str, args: dict,
             if not page:
                 return "No results found." if offset == 0 else f"No further results at offset={offset}."
             return f"{format_sources(page, start_index=offset + 1)}\n{_page_trailer(len(page), offset, limit, has_more)}"
+
+        case 'config_help':
+            from ..core.config_help import NO_PAGES, format_found, format_page
+            query = (args.get('query') or '').strip()
+            if not query:
+                return 'Error: укажите вопрос или имя страницы справки'
+            limit = int(limit_arg or 5)
+            result = engine.config_help(query, source_id=source_id, limit=limit + 1, offset=offset)
+            if result.get('empty'):
+                return NO_PAGES
+            if result.get('page'):
+                return format_page(result['page'])
+            page = result['found'][:limit]
+            if not page:
+                return (f'Во встроенной справке конфигурации нет страниц по запросу «{query}».' if offset == 0
+                        else f"No further results at offset={offset}.")
+            return (f"{format_found(page, result['exact'], offset + 1)}\n"
+                    f"{_page_trailer(len(page), offset, limit, len(result['found']) > limit)}").rstrip()
 
         case 'list_sources':
             sources = engine.list_sources()

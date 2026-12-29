@@ -396,6 +396,17 @@ class SearchEngine:
                 row['help'] = helped[oid][1]
         return [row for _, (_, row) in sorted(scored.items(), key=rank)]
 
+    def config_help(self, query: str, source_id: str | None = None, limit: int = 5, offset: int = 0) -> dict:
+        """Встроенная справка: {'page'} — страница по точному имени, иначе {'found', 'exact'}."""
+        from .config_help import has_pages, read_pages, search_pages
+        conn = self.db.read_conn()
+        if not has_pages(conn):
+            return {'empty': True}
+        if page := read_pages(conn, query, source_id, canonicalize_kind):
+            return {'page': self._attach_source_labels([page])[0]}
+        found, exact = search_pages(conn, _fts_rows, query, source_id, limit, offset)
+        return {'found': self._attach_source_labels(found), 'exact': exact}
+
     def _objects_named_by(self, query: str, extra: str, filter_params: list) -> set[int]:
         """Объекты, в имени которых есть каждое слово запроса (по основе):
         «поступление товаров» → ПоступлениеТоваровУслуг. Только для запроса из
